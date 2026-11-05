@@ -1,5 +1,5 @@
 [Unit]
-Description=Collect anime news and compile Chinese RSS with OpenCode 2
+Description=Refresh anime (15m) and domestic events (12h) with OpenCode 2
 Wants=network-online.target
 After=network-online.target
 

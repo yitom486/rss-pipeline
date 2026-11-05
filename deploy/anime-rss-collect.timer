@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh anime RSS every fifteen minutes
+Description=Check RSS queues every fifteen minutes (event sources every twelve hours)
 
 [Timer]
 OnCalendar=*-*-* *:00/15:00

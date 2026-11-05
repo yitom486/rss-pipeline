@@ -8,23 +8,28 @@
 - 国内展会：<https://tomy.wutsuu0577.sbs/feeds/events.xml>
 - 综合：<https://tomy.wutsuu0577.sbs/feeds/all.xml>
 
-RSS 2.0 的 description 与 content:encoded 均包含中文编译、AI 背景与解读、原始标题、来源链接及模型标注。中文内容是编译摘要，不是全文翻译。未取得正文时标注仅据来源摘要；没有依据的背景不补造。来源与 AI 文本转义后输出。
+RSS 2.0 的 description 与 content:encoded 均包含中文摘要、AI 背景与解读、原始标题、来源链接及模型标注。日文等外语翻译并摘要；中文保留原始标题，只摘要整理。未取得正文时标注资料范围；没有依据的背景不补造。来源与 AI 文本转义后输出。
 
 ## 已接入与限制
 
 - Anime! Anime!：官方 RSS 1.0/RDF，优先读取正文；也包括游戏、声优等 ACG 内容。
 - Comic Natalie：配置官方 Atom。独立探测曾 HTTP 200，正式采集返回 HTTP 405；单独记录故障，继续其他来源，尚不能认定稳定接通。
 - ChinaJoy：按官网正常匿名游客流程取得临时凭证，读取官方新闻栏目 19095。凭证仅在内存使用。筛选 ChinaJoy、ComicJoy、漫展、展会、华服、开票、延期与取消标题，正文通过官网 CMS 获取。发布时间按 Asia/Shanghai 解析。
+- 次元黄页：读取公开全国列表前3页，筛选尚未结束的动漫、同人等活动，保存日期、地区、场馆及列表状态。身份按活动编号保持稳定，实际来源链接指向相应分页。
+- 高校动漫网：读取尚未结束的活动列表前3页，以活动标题过滤无关展览；活动日期不当作公告发布日期。
+- ComiDay：已接入官网公告列表，当前可读公告超出30天窗口，状态标为stale，不补发旧闻。
 - B 站会员购返回 412，COMICUP 返回 400，动漫节官网超时，旧 CICF 官网资讯停在 2019 年；未将这些列为有效来源。
 
-国内仅覆盖 ChinaJoy / ComicJoy 官方资讯，也包含配套赛事与招募，不是全国漫展目录。城市筛选、结构化票务、同一公告 URL 变更的版本历史尚未实现；目前按 URL 去重，不能宣称已经持续追踪同页延期或取消。跨站同事件也尚未自动合并。
+次元黄页与高校动漫网是第三方聚合来源，条目固定标注“待主办方核实”，显示首次收录时间，不声称主办方刚刚官宣；不发布未核实票价，发现标题“免费”与列表收费记录冲突时单独提示。前3页与标题筛选不等于全国完整覆盖。跨站同一活动尚未模糊合并，可能重复；城市专属订阅和票务结构化尚未实现。
+
+国内条目的标题、摘要、活动时间、地区、场馆、状态变化会生成新版本；ChinaJoy还检查30天内公告正文。旧版连同AI结果保存30天，新版用新GUID发布并标注资料更新。新版AI失败时旧版继续可读；新版本有自己的30天保存窗口。来源未实际提供的变更不能推断，其他网站未进入列表的改动也无法保证发现。日本资讯继续按URL去重。
 
 ## 存储与额度
 
 - 独立 SQLite：`/root/rss-pipeline/anime.db`，不访问原 Telegram 数据库。保存标题、来源摘要、正文素材、发布时间、首次发现时间、中文编译、背景解读、模型、用量、处理时间、重试次数和安全错误码。
 - 保存 30 天，采集时清理过期内容，HTTP 查询同时应用时间窗口。初次发现已过期、未来时间或未知时间条目不发布。
-- 成功条目不重复调用 AI；失败从五分钟起指数退避，最长 24 小时。每次最多处理三篇，各频道轮流取最新待处理项。单篇最多输出 4500 tokens，正文输入最多 14000 字符。
-- 每 15 分钟检查一次；订阅端仍有自己的刷新周期。
+- 同一版本成功后不重复调用 AI；失败从五分钟起指数退避，最长24小时。默认每次最多处理三篇，兼顾不同频道和来源，防止大量新活动挤占其他来源。单篇最多输出4500 tokens，正文输入最多14000字符。
+- 日本来源每15分钟检查，国内来源每12小时检查；源级调度基于数据库记录，进程重启不会重置频率。失败来源最多每小时重试一次（日本仍15分钟）。后台每15分钟唤醒，也可继续处理已入队的新活动；不意味着重复抓取国内来源。订阅端有自己的刷新周期。开票窗口与临近展会的单独加速监测尚未启用。
 - 密钥在 `/root/.config/anime-rss/env`，目录 0700、文件 0600，不进入 Git、RSS 或日志。可调整 `OPENCODE_BASE_URL`、`ANIME_MODEL`、`ANIME_REASONING`、`ANIME_RETENTION_DAYS`。
 - Contributor 数据政策遵循供应商条款；仅发送公开来源资料和编辑指令，不发送服务器配置、密钥或个人会话。
 - 当前没有 PostgreSQL 后端；单机试运行使用 SQLite，增加多节点或大量并发写入时再迁移存储层。
@@ -35,13 +40,14 @@ RSS 2.0 的 description 与 content:encoded 均包含中文编译、AI 背景与
 cd /root/rss-pipeline
 uv run python -m rss_pipeline.anime status
 uv run python -m rss_pipeline.anime collect
+uv run python -m rss_pipeline.anime collect --collect-channel events --force
 uv run python -m rss_pipeline.anime run --limit 3 --base-url https://tomy.wutsuu0577.sbs/feeds
 uv run python -m rss_pipeline.anime publish --base-url https://tomy.wutsuu0577.sbs/feeds
 systemctl status anime-rss-web anime-rss-collect.timer
 journalctl -u anime-rss-collect.service -n 30 --no-pager
 ```
 
-collect 不调用 AI；publish 仅重建本地 XML；run 采集、处理有限条目并发布。`--process-channel events` 仅处理展会。命令共享采集锁，HTTP 服务独立只读。
+collect 不调用AI；默认遵守源级频率，`--collect-channel events --force` 可手工立即检查国内来源。publish仅重建本地XML；run采集并处理有限条目。`--process-channel events`仅处理展会。命令共享采集锁，HTTP服务独立只读。
 
 `--sources /path/to/sources.json` 接收 name/url/channel 数组，channel 为 anime 或 events，可接入其他公开 RSS/Atom/RDF。`import-feed --file /path/to/events.xml --channel events --source-name 主办方` 可导入有明确来源的本地 feed，再通过 run 处理。
 

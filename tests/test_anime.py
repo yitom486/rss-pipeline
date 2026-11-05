@@ -175,7 +175,7 @@ def test_chinajoy_official_visitor_flow_filters_and_chinese_timezone():
             dict(id=125, title='ChinaJoy 大赛招募', summary='报名', publishDate='2026-11-04 20:00:00.0'),
         ]}})
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        rows = anime.chinajoy_candidates(client, anime.DEFAULT_SOURCES[-1])
+        rows = anime.chinajoy_candidates(client, next(s for s in anime.DEFAULT_SOURCES if s.get('kind') == 'chinajoy'))
     assert len(rows) == 2
     assert rows[0]['published_at'] == anime.timestamp('2026-11-04T12:00:00Z')
     assert rows[0]['url'] != rows[1]['url']
