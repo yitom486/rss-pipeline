@@ -13,6 +13,15 @@ def candidate(now, url='https://example.org/news/1', channel='anime'):
     return dict(url=url, source='Example', channel=channel, title='新作', excerpt='新作の情報', published_at=now)
 
 
+def approve_pending(db, now):
+    # These transport/publishing tests start after an editorial approval.
+    db.execute('''INSERT INTO anime_editorial_reviews
+        (article_id,decision,score,category,reason,model,reviewed_at)
+        SELECT id,'publish',80,'announcement','测试已审核','test',?
+        FROM anime_articles WHERE channel='anime' ''', (now,))
+    db.commit()
+
+
 def test_ingest_dates_dedup_retention(tmp_path):
     now = int(time.time())
     with anime.connect(tmp_path / 'test.db') as db:
@@ -52,6 +61,7 @@ def test_success_persistence_and_reader_content(tmp_path, monkeypatch):
     now = int(time.time())
     with anime.connect(tmp_path / 'test.db') as db, httpx.Client(transport=httpx.MockTransport(handler)) as client:
         anime.ingest(db, [candidate(now)], now, 30)
+        approve_pending(db, now)
         assert anime.process(db, client, 1, now) == {'processed': 1, 'failed': 0}
         assert anime.process(db, client, 1, now) == {'processed': 0, 'failed': 0}
         assert len(calls) == 1
@@ -83,6 +93,7 @@ def test_failure_is_not_published_and_backs_off(tmp_path, monkeypatch, response)
     now = int(time.time())
     with anime.connect(tmp_path / 'test.db') as db, httpx.Client(transport=httpx.MockTransport(handler)) as client:
         anime.ingest(db, [candidate(now)], now, 30)
+        approve_pending(db, now)
         assert anime.process(db, client, 1, now)['failed'] == 1
         assert anime.process(db, client, 1, now)['failed'] == 0
         row = db.execute('SELECT * FROM anime_articles').fetchone()
@@ -188,6 +199,7 @@ def test_channel_processing_fairness(tmp_path, monkeypatch):
         anime.ingest(db, [candidate(now, 'https://example.org/a1'), candidate(now - 1, 'https://example.org/a2'),
                           candidate(now - 2, 'https://example.org/a3'),
                           candidate(now - 86400, 'https://example.org/e1', 'events')], now, 30)
+        approve_pending(db, now)
         processed = []
         def fake_enrich(client, item, material, scope):
             processed.append(item['channel'])
