@@ -1,0 +1,16 @@
+[Unit]
+Description=Anime RSS read-only HTTP service
+After=network.target
+
+[Service]
+WorkingDirectory=/root/rss-pipeline
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime serve --base-url https://tomy.wutsuu0577.sbs/feeds
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

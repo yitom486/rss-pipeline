@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh anime RSS every fifteen minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+RandomizedDelaySec=30
+Persistent=true
+Unit=anime-rss-collect.service
+
+[Install]
+WantedBy=timers.target

@@ -1,5 +1,14 @@
 # 开发与验证记录
 
+## 2026-11-05：动漫与国内展会 RSS 试运行
+
+- 新增独立 anime 模块、SQLite 存储、只读 HTTP 服务、每15分钟采集 timer；与现有 Telegram 进程及数据库隔离。
+- OpenCode v2.0.32 / v2 Go 网关，Muse Spark 1.3 Contributor，reasoning effort medium。真实生成两篇日本 ACG 资讯和一篇 ChinaJoy 官方赛事公告，保存中文编译、背景、解读与 usage；未发送 Telegram。
+- 官方 Anime! Anime! RDF 与 ChinaJoy 公开游客新闻流程已真实取得候选及正文。Comic Natalie 独立访问曾成功，正式采集返回405，保留故障状态。其他失败和过期来源未伪装接通。
+- 全套91项测试通过，包含去重、过期、失败重试、RSS转义、来源隔离、HTTP只读查询和条件请求、中国时区、频道公平调度。测试使用临时数据库与模拟请求。
+- Caddy 配置验证通过；保留修改前备份；安装 anime-rss-web.service、anime-rss-collect.service、anime-rss-collect.timer。最终公开 HTTPS 检查：三个订阅地址均200、XML解析成功，分别6条日本ACG、4条国内展会配套资讯、综合10条；每条description均有AI区域。ETag条件请求均304，/feeds/anime.db 返回404。条目数量会随定时采集变化。
+- 试运行范围、来源覆盖和未实现事项见 ANIME_RSS.md。密钥、运行数据库、生成 XML 与运行时报告不提交。
+
 ## 2026-10-11：全局 diagram-design、渲染上传与社区来源
 
 - 按用户给定仓库，使用 skill-installer 将 `cathrynlavery/diagram-design` 的 `skills/diagram-design` 安装到 `/root/.codex/skills/diagram-design`，quick_validate 通过。全局 skill 在后续回合发现；不是在资讯仓库内复制第三方源码。

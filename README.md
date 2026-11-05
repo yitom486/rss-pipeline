@@ -1,5 +1,7 @@
 # 个人资讯助手
 
+新增独立的[动漫与国内展会 RSS 试运行](ANIME_RSS.md)：OpenCode 2 / Muse 1.3 Contributor 中文编译与简短解读，保存 30 天，通过自有域名供外部应用订阅。使用独立数据库与服务。
+
 Python + uv + HTTPX + SQLite + Codex App Server，Telegram 只使用原生富文本。
 
 ## 架构与运行状态

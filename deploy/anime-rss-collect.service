@@ -1,0 +1,14 @@
+[Unit]
+Description=Collect anime news and compile Chinese RSS with OpenCode 2
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/rss-pipeline
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime run --limit 3 --base-url https://tomy.wutsuu0577.sbs/feeds
+TimeoutStartSec=10min
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

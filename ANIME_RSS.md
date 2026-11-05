@@ -1,0 +1,56 @@
+# 动漫与展会 RSS 试运行
+
+采用 OpenCode **v2** 官方 Go 网关，模型 `muse-spark-1.3-contributor`，思考等级 `medium`。本机 CLI 为 v2.0.32。资讯处理通过受限 HTTP 推理请求，不启动具有文件和终端权限的编码 agent。
+
+## 订阅
+
+- 日本动漫：<https://tomy.wutsuu0577.sbs/feeds/anime.xml>
+- 国内展会：<https://tomy.wutsuu0577.sbs/feeds/events.xml>
+- 综合：<https://tomy.wutsuu0577.sbs/feeds/all.xml>
+
+RSS 2.0 的 description 与 content:encoded 均包含中文编译、AI 背景与解读、原始标题、来源链接及模型标注。中文内容是编译摘要，不是全文翻译。未取得正文时标注仅据来源摘要；没有依据的背景不补造。来源与 AI 文本转义后输出。
+
+## 已接入与限制
+
+- Anime! Anime!：官方 RSS 1.0/RDF，优先读取正文；也包括游戏、声优等 ACG 内容。
+- Comic Natalie：配置官方 Atom。独立探测曾 HTTP 200，正式采集返回 HTTP 405；单独记录故障，继续其他来源，尚不能认定稳定接通。
+- ChinaJoy：按官网正常匿名游客流程取得临时凭证，读取官方新闻栏目 19095。凭证仅在内存使用。筛选 ChinaJoy、ComicJoy、漫展、展会、华服、开票、延期与取消标题，正文通过官网 CMS 获取。发布时间按 Asia/Shanghai 解析。
+- B 站会员购返回 412，COMICUP 返回 400，动漫节官网超时，旧 CICF 官网资讯停在 2019 年；未将这些列为有效来源。
+
+国内仅覆盖 ChinaJoy / ComicJoy 官方资讯，也包含配套赛事与招募，不是全国漫展目录。城市筛选、结构化票务、同一公告 URL 变更的版本历史尚未实现；目前按 URL 去重，不能宣称已经持续追踪同页延期或取消。跨站同事件也尚未自动合并。
+
+## 存储与额度
+
+- 独立 SQLite：`/root/rss-pipeline/anime.db`，不访问原 Telegram 数据库。保存标题、来源摘要、正文素材、发布时间、首次发现时间、中文编译、背景解读、模型、用量、处理时间、重试次数和安全错误码。
+- 保存 30 天，采集时清理过期内容，HTTP 查询同时应用时间窗口。初次发现已过期、未来时间或未知时间条目不发布。
+- 成功条目不重复调用 AI；失败从五分钟起指数退避，最长 24 小时。每次最多处理三篇，各频道轮流取最新待处理项。单篇最多输出 4500 tokens，正文输入最多 14000 字符。
+- 每 15 分钟检查一次；订阅端仍有自己的刷新周期。
+- 密钥在 `/root/.config/anime-rss/env`，目录 0700、文件 0600，不进入 Git、RSS 或日志。可调整 `OPENCODE_BASE_URL`、`ANIME_MODEL`、`ANIME_REASONING`、`ANIME_RETENTION_DAYS`。
+- Contributor 数据政策遵循供应商条款；仅发送公开来源资料和编辑指令，不发送服务器配置、密钥或个人会话。
+- 当前没有 PostgreSQL 后端；单机试运行使用 SQLite，增加多节点或大量并发写入时再迁移存储层。
+
+## 运维
+
+```bash
+cd /root/rss-pipeline
+uv run python -m rss_pipeline.anime status
+uv run python -m rss_pipeline.anime collect
+uv run python -m rss_pipeline.anime run --limit 3 --base-url https://tomy.wutsuu0577.sbs/feeds
+uv run python -m rss_pipeline.anime publish --base-url https://tomy.wutsuu0577.sbs/feeds
+systemctl status anime-rss-web anime-rss-collect.timer
+journalctl -u anime-rss-collect.service -n 30 --no-pager
+```
+
+collect 不调用 AI；publish 仅重建本地 XML；run 采集、处理有限条目并发布。`--process-channel events` 仅处理展会。命令共享采集锁，HTTP 服务独立只读。
+
+`--sources /path/to/sources.json` 接收 name/url/channel 数组，channel 为 anime 或 events，可接入其他公开 RSS/Atom/RDF。`import-feed --file /path/to/events.xml --channel events --source-name 主办方` 可导入有明确来源的本地 feed，再通过 run 处理。
+
+部署模板在 deploy/anime-rss-*。HTTP 仅监听 127.0.0.1:8787，Caddy 转发 /feeds/*，只开放三个 XML 地址及内部健康检查，不开放数据库、目录或生成接口。支持 ETag、条件请求、五分钟缓存。健康检查表示进程存活，来源新鲜度应看 status 和采集日志。
+
+试运行采用服务器已有域名。Caddy 修改前备份在 `/root/rss-deploy-backups/anime-rss-20261105T135658Z/`。更换域名需同步调整 Caddy 与两个 service 的 base-url，并保持旧地址重定向。尚未接入 Telegram 频道，需明确目标与权限；RSS 应用可直接订阅。
+
+## 验证与文档
+
+离线测试覆盖三种 feed 格式、日期与时区、过期清理、去重、AI 失败与退避、正文降级、RSS 转义、私网重定向拒绝、来源故障隔离、HTTP 条件请求和过期过滤、游客流程及频道调度。真实测试使用用户授权的 OpenCode Go 密钥和公开资讯，不发送 Telegram。
+
+[OpenCode v2 接口](https://dev.opencode.ai/v2/docs/console/harnesses) · [Go 模型与额度](https://dev.opencode.ai/v2/docs/console/go/)
