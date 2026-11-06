@@ -5,6 +5,7 @@ Run with uv run python -m rss_pipeline.anime --help.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import html
@@ -29,7 +30,7 @@ from . import anime_sources
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
-from .anime_ai import AIError, request_json
+from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
 ATOM = '{http://www.w3.org/2005/Atom}'
@@ -243,6 +244,7 @@ def connect(path):
         id TEXT PRIMARY KEY, url TEXT NOT NULL, channel TEXT NOT NULL,
         published_at INTEGER NOT NULL, first_seen INTEGER NOT NULL,
         snapshot TEXT NOT NULL, archived_at INTEGER NOT NULL)''')
+    ai_schema(db)
     anime_editorial.schema(db)
     anime_research.schema(db)
     db.commit()
@@ -369,7 +371,10 @@ def enrich(client, item, material, scope):
         if not isinstance(choice,dict):
             raise AIError('AI_invalid_name_choice')
         original, translated, source_id = choice.get('original'), choice.get('translated'), choice.get('source_id')
-        if (not isinstance(original,str) or original not in set(research.get('works',[])) | set(names)
+        anchors = [*research.get('works',[]), *names, item['title'], item['excerpt'], material]
+        grounded = isinstance(original,str) and len(anime_research.name_key(original)) > 1 and any(
+            anime_research.name_key(original) in anime_research.name_key(anchor) for anchor in anchors)
+        if (not grounded
             or not isinstance(translated,str) or not 0<len(translated.strip())<=150
             or not isinstance(source_id,str) or source_id not in available):
             raise AIError('AI_invalid_name_choice')
@@ -402,16 +407,32 @@ def enrich(client, item, material, scope):
     return result, usage, model
 
 
-def process(db, client, limit, now, channel='all', article_id=None):
-    rows = db.execute('''SELECT * FROM (
-        SELECT a.*,coalesce(r.score,0) AS editorial_score,
-        row_number() OVER (PARTITION BY a.channel,a.source
-                          ORDER BY coalesce(r.score,0) DESC,a.published_at DESC) AS queue_rank
+def generation_queue(db, limit, now, channel='all'):
+    rows = db.execute('''SELECT a.*,coalesce(r.score,0) AS editorial_score
         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
-        WHERE a.result IS NULL AND a.next_retry <= ? AND (?='all' OR a.channel=?)
+        WHERE a.result IS NULL AND a.next_retry<=? AND (?='all' OR a.channel=?)
         AND (a.channel!='anime' OR (r.decision='publish' AND r.score>=?))
-        ) ORDER BY queue_rank, channel, editorial_score DESC, published_at DESC, source LIMIT ?''',
-        (now, channel, channel, anime_editorial.MIN_SCORE, limit)).fetchall()
+        ORDER BY a.published_at DESC,editorial_score DESC,a.id''',
+        (now,channel,channel,anime_editorial.MIN_SCORE)).fetchall()
+    fresh=[r for r in rows if r['channel']=='anime' and r['published_at']>=now-86400]
+    old=[r for r in rows if r['channel']=='anime' and r['published_at']<now-86400]
+    events=[r for r in rows if r['channel']=='events']
+    if channel=='events':
+        return events[:limit]
+    reserved=1 if events and limit>1 else 0
+    selected=fresh[:max(0,limit-reserved)]
+    if len(selected)<limit-reserved:
+        selected+=old[:1]
+    if len(selected)<limit:
+        selected+=events[:1]
+    return selected[:limit]
+
+
+def process(db, client, limit, now, channel='all', article_id=None):
+    blocked=cooldown_until(db,now)
+    if blocked:
+        return {'processed':0,'failed':0,'deferred_until':blocked}
+    rows=generation_queue(db,limit,now,channel)
     if article_id:
         rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NOT NULL', (article_id,)).fetchall()
     counts = {'processed': 0, 'failed': 0}
@@ -455,20 +476,26 @@ def process(db, client, limit, now, channel='all', article_id=None):
                        (material, scope, item['id']))
             db.commit()
         item['input_scope'] = scope
-        item['research'] = anime_research.gather(db, client, item, material, int(time.time()), public_get)
         try:
+            item['research'] = anime_research.gather(db, client, item, material, int(time.time()), public_get)
+            if item['research'].get('status')=='rate_limited':
+                raise AIError(item['research']['error'],item['research'].get('retry_after'))
             result, usage, model = enrich(client, item, material, scope)
             db.execute('''UPDATE anime_articles SET result=?,model=?,usage=?,processed_at=?,
                           material=?,input_scope=?,attempts=attempts+1,last_error=NULL WHERE id=?''',
                        (json.dumps(result, ensure_ascii=False), model, json.dumps(usage), now, material, scope, item['id']))
             counts['processed'] += 1
         except AIError as exc:
-            retry = now + min(86400, 300 * 2 ** min(item['attempts'], 8))
+            blocked=record_backoff(db,exc,int(time.time()))
+            retry = max(blocked,now + min(86400, 300 * 2 ** min(item['attempts'], 8)))
             db.execute('''UPDATE anime_articles SET attempts=attempts+1,last_error=?,
                           next_retry=? WHERE id=?''', (str(exc), retry, item['id']))
             counts['failed'] += 1
             print(json.dumps({'article': item['id'][:12], 'error': str(exc)}))
         db.commit()
+        if cooldown_until(db,int(time.time())):
+            counts['deferred_until']=cooldown_until(db,int(time.time()))
+            break
     return counts
 
 
@@ -720,7 +747,7 @@ def collect(db, client, sources, now, retention, force=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['collect', 'run', 'review', 'rewrite', 'publish', 'status', 'import-feed', 'serve'])
+    parser.add_argument('command', choices=['collect', 'run', 'work', 'review', 'rewrite', 'publish', 'status', 'import-feed', 'serve'])
     parser.add_argument('--env-file', type=Path, default=Path('/root/.config/anime-rss/env'))
     parser.add_argument('--db', type=Path, default=ROOT / 'anime.db')
     parser.add_argument('--output', type=Path, default=ROOT / 'reports/anime-rss/public')
@@ -749,11 +776,16 @@ def main():
         serve(args.db, base, retention, args.host, args.port)
         return
     args.db.parent.mkdir(parents=True, exist_ok=True)
-    with args.db.with_suffix('.run.lock').open('w') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.exit(1, 'Anime collection already running\n')
+    with ExitStack() as stack:
+        kinds = ('collect','process') if args.command=='run' else (
+            ('collect',) if args.command in ('collect','import-feed') else ('process',))
+        for kind in kinds:
+            lock=stack.enter_context(args.db.with_suffix('.'+kind+'.lock').open('a'))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(json.dumps({'skipped':'already_running','stage':kind}))
+                return
         with connect(args.db) as db, httpx.Client(
             headers={'User-Agent': 'anime-rss/0.1 (+RSS aggregation)'},
             timeout=httpx.Timeout(25, connect=8), follow_redirects=False
@@ -762,6 +794,10 @@ def main():
             if args.command == 'status':
                 print(json.dumps({'articles': [dict(r) for r in db.execute(
                     'SELECT channel,count(*) AS total,sum(result IS NOT NULL) AS processed FROM anime_articles GROUP BY channel')],
+                    'provider_deferred_until': cooldown_until(db,now),
+                    'pending': [dict(r) for r in db.execute('''SELECT a.channel,count(*) AS total,min(a.published_at) AS oldest,max(a.published_at) AS newest
+                        FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
+                        WHERE a.result IS NULL AND (a.channel!='anime' OR (r.decision='publish' AND r.score>=65)) GROUP BY a.channel''')],
                     'sources': [dict(r) for r in db.execute('SELECT * FROM anime_source_checks')],
                     'editorial': [dict(r) for r in db.execute('SELECT decision,count(*) AS total FROM anime_editorial_reviews GROUP BY decision')]}, ensure_ascii=False))
                 return
@@ -777,10 +813,17 @@ def main():
                     parser.error('--file is required for import-feed')
                 source = {'name': args.source_name, 'channel': args.channel, 'url': base + '/'}
                 report['added'] = ingest(db, parse_feed(args.file.read_bytes(), source), now, retention)
-            if args.command in ('run', 'review') and args.process_channel in ('all', 'anime'):
+            if args.command=='work':
+                first=process(db,client,min(1,args.limit),int(time.time()),args.process_channel)
+                report.update(first)
+            if (args.command in ('run', 'work', 'review') and args.process_channel in ('all', 'anime')
+                    and (args.command!='work' or report.get('processed',0)+report.get('failed',0)<args.limit)):
                 report['editorial'] = anime_editorial.review(db, client, now, args.review_limit)
-            if args.command == 'run':
-                report.update(process(db, client, args.limit, now, args.process_channel))
+            if args.command in ('run','work'):
+                remaining=args.limit-(report.get('processed',0)+report.get('failed',0))
+                result=process(db,client,remaining,int(time.time()),args.process_channel)
+                for key,value in result.items():
+                    report[key]=report.get(key,0)+value if key in ('processed','failed') else value
             if args.command == 'rewrite':
                 if not db.execute('SELECT 1 FROM anime_articles WHERE id=? AND result IS NOT NULL', (args.article_id,)).fetchone():
                     parser.error('Published article not found')

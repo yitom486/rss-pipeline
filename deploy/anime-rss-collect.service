@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh anime (15m) and domestic events (12h) with OpenCode 2
+Description=Refresh anime (15m) and domestic events (12h)
 Wants=network-online.target
 After=network-online.target
 
@@ -7,8 +7,8 @@ After=network-online.target
 Type=oneshot
 WorkingDirectory=/root/rss-pipeline
 Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime run --limit 3 --base-url https://tomy.wutsuu0577.sbs/feeds
-TimeoutStartSec=30min
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime collect --base-url https://tomy.wutsuu0577.sbs/feeds
+TimeoutStartSec=5min
 NoNewPrivileges=true
 PrivateTmp=true
 UMask=0077

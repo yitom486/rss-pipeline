@@ -233,3 +233,52 @@ def test_rewrite_failure_preserves_published_content_and_guid(tmp_path,monkeypat
         row=db.execute('SELECT * FROM anime_articles').fetchone()
         assert row['result']==original and row['model']=='old-model' and row['id']==identity
         assert row['input_scope']=='feed_excerpt'
+
+
+def test_fresh_news_precedes_high_scoring_backlog(tmp_path):
+    now=int(time.time())
+    with anime.connect(tmp_path/'queue.db') as db:
+        anime.ingest(db,[candidate(now,'https://example.org/fresh'),
+            candidate(now-7*86400,'https://example.org/old'),
+            candidate(now-8*86400,'https://example.org/older'),
+            candidate(now,'https://example.org/event','events')],now,30)
+        approve_pending(db,now)
+        db.execute("UPDATE anime_editorial_reviews SET score=99")
+        db.execute("UPDATE anime_editorial_reviews SET score=66 WHERE article_id=(SELECT id FROM anime_articles WHERE url LIKE '%/fresh')")
+        rows=anime.generation_queue(db,6,now)
+        assert [r['url'].split('/')[-1] for r in rows]==['fresh','old','event']
+
+
+def test_provider_rate_limit_stops_batch_and_defers_other_stages(tmp_path,monkeypatch):
+    now=int(time.time());calls=[]
+    with anime.connect(tmp_path/'backoff.db') as db:
+        anime.ingest(db,[candidate(now,'https://example.org/1'),candidate(now-1,'https://example.org/2')],now,30)
+        approve_pending(db,now)
+        monkeypatch.setattr(anime,'public_get',lambda *args:b'')
+        def fail(*args):
+            calls.append(1)
+            raise anime.AIError('AI_HTTP_429',retry_after=120)
+        monkeypatch.setattr(anime,'enrich',fail)
+        with httpx.Client() as client:
+            result=anime.process(db,client,2,now)
+            assert result['failed']==1 and result['deferred_until']>=now+120
+            assert anime.process(db,client,2,now)['failed']==0
+            assert anime.anime_editorial.review(db,client,now)['deferred_until']>=now+120
+        assert len(calls)==1
+        assert db.execute('SELECT sum(attempts) FROM anime_articles').fetchone()[0]==1
+
+
+def test_collection_can_run_while_processing_lock_is_held(tmp_path,monkeypatch,capsys):
+    import fcntl
+    import sys
+    path=tmp_path/'locks.db'
+    sources=tmp_path/'sources.json';sources.write_text('[]')
+    common=['--db',str(path),'--env-file',str(tmp_path/'missing-env'),'--output',str(tmp_path/'out')]
+    with path.with_suffix('.process.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(sys,'argv',['anime','work',*common])
+        anime.main()
+        assert json.loads(capsys.readouterr().out)['stage']=='process'
+        monkeypatch.setattr(sys,'argv',['anime','collect',*common,'--sources',str(sources)])
+        anime.main()
+        assert json.loads(capsys.readouterr().out)['added']==0

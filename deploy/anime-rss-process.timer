@@ -1,0 +1,10 @@
+[Unit]
+Description=Resume anime editorial queue after each processing pass
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=60s
+Unit=anime-rss-process.service
+
+[Install]
+WantedBy=timers.target

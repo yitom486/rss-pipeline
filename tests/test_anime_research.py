@@ -145,3 +145,25 @@ def test_identity_boilerplate_is_not_published(monkeypatch,text):
     with httpx.Client(transport=httpx.MockTransport(lambda req:answer(data))) as client:
         with pytest.raises(AIError,match='AI_invalid_reader_voice'):
             anime.enrich(client,item(int(time.time())),'正文','article')
+
+
+def test_english_original_and_punctuation_alias_use_verified_chinese_name(monkeypatch):
+    monkeypatch.setenv('OPENCODE_API_KEY','test-only')
+    value=item(int(time.time()))
+    value['title']='Cyberpunk: Edgerunners 2 announces production'
+    value['research']={'works':[], 'names':[], 'sources':[{'source_id':'R1',
+        'url':'https://example.org/official','title':'官方资料','text':'赛博朋克：边缘行者 2 已公布制作决定。'}]}
+    data=dict(title_zh='赛博朋克：边缘行者 2 公布制作决定',summary='制作决定已公布。',
+        background='',analysis='',sources_used=['R1'],name_choices=[{
+            'original':'Cyberpunk Edgerunners 2','translated':'赛博朋克：边缘行者 2','source_id':'R1'}])
+    with httpx.Client(transport=httpx.MockTransport(lambda req:answer(data))) as client:
+        result,_,_=anime.enrich(client,value,'原始报道','article')
+    assert result['name_choices'][0]['translated']=='赛博朋克：边缘行者 2'
+
+
+def test_retry_after_is_honored_without_exposing_response(monkeypatch):
+    monkeypatch.setenv('OPENCODE_API_KEY','test-only')
+    with httpx.Client(transport=httpx.MockTransport(lambda req:httpx.Response(429,
+            headers={'Retry-After':'180'},json={'error':{'message':'private details'}}))) as client:
+        with pytest.raises(AIError) as caught:request_json(client,'test',{},'test')
+    assert str(caught.value)=='AI_HTTP_429' and caught.value.retry_after==180

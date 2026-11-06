@@ -19,6 +19,8 @@ __pycache__/
 
 # Runtime collection lock
 *.run.lock
+*.collect.lock
+*.process.lock
 
 # Generated persistent reports
 reports/

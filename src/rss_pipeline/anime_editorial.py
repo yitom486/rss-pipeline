@@ -1,8 +1,9 @@
+import time
 """Evidence-limited editorial selection before translating Japanese candidates."""
 import hashlib
 import json
 
-from .anime_ai import AIError, request_json
+from .anime_ai import AIError, request_json, cooldown_until, record_backoff
 
 MIN_SCORE = 65
 CATEGORIES = {'announcement', 'release', 'trailer', 'production', 'industry',
@@ -59,6 +60,9 @@ def validate(result, ids, recent_ids):
 
 
 def review(db, client, now, limit=20):
+    blocked=cooldown_until(db,now)
+    if blocked:
+        return {'reviewed':0,'approved':0,'skipped':0,'held':0,'failed':0,'deferred_until':blocked}
     candidates = db.execute('''SELECT * FROM (
         SELECT a.*,row_number() OVER (PARTITION BY a.source ORDER BY a.published_at DESC) AS source_rank
         FROM anime_articles a
@@ -89,11 +93,12 @@ def review(db, client, now, limit=20):
         result, usage, model = request_json(client, PROMPT, payload, 'ses_anime_review_' + batch, 16000)
         rows = validate(result, ids, {r['id'] for r in [*recent, *selected]})
     except AIError as exc:
+        blocked=record_backoff(db,exc,max(now,int(time.time())))
         # An invalid batch never partially approves articles; retry without publishing them.
         for row in candidates:
             previous = db.execute('SELECT attempts FROM anime_editorial_reviews WHERE article_id=?', (row['id'],)).fetchone()
             attempts = (previous['attempts'] if previous else 0) + 1
-            retry = now + min(86400, 300 * 2 ** min(attempts - 1, 8))
+            retry = max(blocked,now + min(86400, 300 * 2 ** min(attempts - 1, 8)))
             db.execute('''INSERT INTO anime_editorial_reviews
                 (article_id,decision,reviewed_at,attempts,next_retry,last_error)
                 VALUES (?,'error',?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET

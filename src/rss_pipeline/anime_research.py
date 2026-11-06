@@ -31,6 +31,11 @@ def norm(value):
     return re.sub(r'\s+', '', unicodedata.normalize('NFKC', value)).casefold()
 
 
+def name_key(value):
+    # Punctuation/spacing aliases are allowed; season digits and actual words remain.
+    return re.sub(r'[\s:：・·\-—「」『』《》!！?？*]', '',unicodedata.normalize('NFKC',value)).casefold()
+
+
 def cached(db, key, now):
     row = db.execute('SELECT payload FROM anime_lookup_cache WHERE cache_key=? AND expires_at>?', (key, now)).fetchone()
     return json.loads(row['payload']) if row else None
@@ -127,8 +132,8 @@ def plan(client, item, material):
     if not isinstance(result.get('works'), list) or not isinstance(result.get('queries'), list):
         raise AIError('research_invalid_plan')
     evidence = norm(item['title'] + '\n' + item['excerpt'] + '\n' + material)
-    works = [s.strip() for s in result['works'][:2] if isinstance(s,str) and 0<len(s.strip())<=100
-             and norm(s) in evidence and re.search('[\u3040-\u30ff\u4e00-\u9fff]', s)]
+    works = [s.strip() for s in result['works'][:2] if isinstance(s,str) and 1<len(s.strip())<=120
+             and norm(s) in evidence]
     queries = []
     for row in result['queries'][:2]:
         if not isinstance(row,dict):
@@ -152,6 +157,9 @@ def gather(db, client, item, material, now, fetch):
     try:
         todo, usage, model = plan(client, item, material)
     except AIError as exc:
+        if str(exc) in ('AI_HTTP_429','AI_quota_exhausted'):
+            return {'status':'rate_limited','retry_after':exc.retry_after,'error':str(exc),
+                    'names':[],'sources':[],'checks':[{'stage':'plan','status':str(exc)}]}
         bundle.update(status='unavailable', checks=[{'stage':'plan','status':str(exc)}])
         todo, usage, model = {'works': [], 'queries': []}, {}, None
     bundle['works'] = todo['works']

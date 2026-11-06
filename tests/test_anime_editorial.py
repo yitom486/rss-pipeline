@@ -53,7 +53,7 @@ def test_editorial_gate_caches_decisions_and_prioritizes_value(tmp_path, monkeyp
             monkeypatch.setattr(anime, 'enrich', enrich)
             monkeypatch.setattr(anime, 'public_get', lambda *args: b'')
             anime.process(db, client, 10, now)
-            assert generated == [ids[2], ids[0]]
+            assert generated == [ids[0], ids[2]]
         assert db.execute('SELECT count(*) FROM anime_articles WHERE result IS NOT NULL').fetchone()[0] == 2
 
 
