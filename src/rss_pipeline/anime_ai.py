@@ -15,7 +15,7 @@ def request_json(client, instructions, payload, session, max_output_tokens=4500)
     key = os.environ.get('OPENCODE_API_KEY', '')
     if not key:
         raise AIError('missing_OPENCODE_API_KEY')
-    model = os.environ.get('ANIME_MODEL', 'muse-spark-1.3-contributor')
+    model = os.environ.get('ANIME_MODEL', 'deepseek-v4.1-flash')
     base = os.environ.get('OPENCODE_BASE_URL', 'https://opencode.ai/inference/go/openai/v1')
     if urlsplit(base).scheme != 'https':
         raise AIError('AI_endpoint_requires_HTTPS')
@@ -24,8 +24,8 @@ def request_json(client, instructions, payload, session, max_output_tokens=4500)
             headers={'Authorization': 'Bearer ' + key, 'x-opencode-session': session},
             json={'model': model, 'instructions': instructions,
                   'input': json.dumps(payload, ensure_ascii=False),
-                  'reasoning': {'effort': os.environ.get('ANIME_REASONING', 'medium')},
-                  'max_output_tokens': max_output_tokens, 'store': False}, timeout=120)
+                  'reasoning': {'effort': os.environ.get('ANIME_REASONING', 'high')},
+                  'max_output_tokens': max_output_tokens, 'store': False}, timeout=300)
     except httpx.HTTPError:
         raise AIError('AI_transport_error') from None
     if response.status_code != 200:

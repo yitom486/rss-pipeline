@@ -1,6 +1,6 @@
 # 动漫与展会 RSS 试运行
 
-采用 OpenCode **v2** 官方 Go 网关，模型 `muse-spark-1.3-contributor`，思考等级 `medium`。本机 CLI 为 v2.0.32。资讯处理通过受限 HTTP 推理请求，不启动具有文件和终端权限的编码 agent。
+采用 OpenCode **v2** 官方 Go 网关，当前模型 `deepseek-v4.1-flash`，思考等级 `high`。旧的`deepseek-v4-flash`标识实测不可用，使用Go当前列出的Flash版本，最小调用确认billing_source=go。本机CLI为v2.0.32；运行时不启动具有文件和终端权限的编码agent。
 
 ## 订阅
 
@@ -8,7 +8,19 @@
 - 国内展会：<https://tomy.wutsuu0577.sbs/feeds/events.xml>
 - 综合：<https://tomy.wutsuu0577.sbs/feeds/all.xml>
 
-RSS 2.0 的 description 与 content:encoded 均包含中文摘要、AI 背景与解读、原始标题、来源链接及模型标注。日文等外语翻译并摘要；中文保留原始标题，只摘要整理。未取得正文时标注资料范围；没有依据的背景不补造。来源与 AI 文本转义后输出。
+RSS 2.0的description与content:encoded展示“资讯摘要”“背景与解读”、原始标题、来源和实际用到的参考资料。公开内容不显示模型名、供应商、AI解读/AI生成等身份标签；这些信息只留在内部运行记录。日文等外语翻译摘要，中文保留原标题。正文自然分段，不凑字数、套模板或反复用“推测”开头；没有实质背景或见解时允许留空，不输出占位句。原文事实、资料限制和解读仍明确区分。
+
+## 中文译名与补充资料
+
+选中日本动漫稿后，先根据已取得的新闻资料生成受限核查计划：最多2个作品名、2条网页查询，查询锚点必须出现在新闻素材中。官方中文名优先；没有可核对的官方名时使用常用译名，并保留原始标题供核对。
+
+作品名使用Bangumi公开API查询，只采纳日文原名精确匹配且中文名不歧义的结果，标记为社区常用译名，不冒充官方认证。作品名近似、不同季或冲突译名不强行匹配。专业职务、公司、原作等与新闻有关的背景，可通过Exa公开MCP检索并补读公开网页；付费托管搜索未启用，不改变OpenCode套餐或隐私设置。
+
+同一作品名成功查询缓存7天，网页查询成功结果缓存3天，失败或限流缓存1小时。每篇最多尝试补读4个页面；正文最多保留4500字符。补读遵守公开URL检查与跳转限制。只取得检索摘要时记录为search_excerpt，不声称读过全文。中文漫展列表不触发无关的日本术语检索。
+
+研究记录按文章保存，失败不伪造背景。生成内容引用的source_id必须存在于实际取得的资料中；新采用译名必须能在对应资料中找到。引用链接由程序生成，未知来源或凭空译名拒绝发布并重试。模型返回的链接不直接信任。公开RSS只列实际采用的参考资料，保留社区译名的来源性质。
+
+Exa公开免密服务有免费速率限制，不保证每篇都能取得补充资料；失败时保留原名或仅按新闻来源编写。high参数是推理设置，不代表事实自动准确。参考：[Exa MCP官方说明](https://exa.ai/docs/get-started/exa-mcp)、[Bangumi API](https://bangumi.github.io/api/)。
 
 ## 已接入与限制
 
@@ -35,7 +47,7 @@ RSS 2.0 的 description 与 content:encoded 均包含中文摘要、AI 背景与
 
 完整批次验证通过才保存决策；未知ID、缺漏、重复ID、非法评分等整批拒绝。审核失败退避重试，期间不直接放行未审核日本稿；国内队列仍可处理。skip/hold不自动重复送审；已发布历史内容继续保留到30天窗口到期。理由与评分来自标题及来源摘要，不代表独立事实核查或全文质量认证。
 
-来源类型区分发行方官方公告与媒体报道。严格区分续作制作决定、新企划、周年活动、重播与商品公告，不将周年或重播误译为续作确定。新闻事实与AI解读仍分开显示。
+来源类型区分发行方官方公告与媒体报道。严格区分续作制作决定、新企划、周年活动、重播与商品公告，不将周年或重播误译为续作确定。新闻事实与背景解读分区显示。
 
 次元黄页与高校动漫网是第三方聚合来源，条目固定标注“待主办方核实”，显示首次收录时间，不声称主办方刚刚官宣；不发布未核实票价，发现标题“免费”与列表收费记录冲突时单独提示。前3页与标题筛选不等于全国完整覆盖。跨站同一活动尚未模糊合并，可能重复；城市专属订阅和票务结构化尚未实现。
 
@@ -45,11 +57,11 @@ RSS 2.0 的 description 与 content:encoded 均包含中文摘要、AI 背景与
 
 - 独立 SQLite：`/root/rss-pipeline/anime.db`，不访问原 Telegram 数据库。保存标题、来源摘要、正文素材、发布时间、首次发现时间、中文编译、背景解读、模型、用量、处理时间、重试次数和安全错误码。
 - 保存 30 天，采集时清理过期内容，HTTP 查询同时应用时间窗口。初次发现已过期、未来时间或未知时间条目不发布。
-- 同一版本成功后不重复调用 AI；失败从五分钟起指数退避，最长24小时。默认每次最多处理三篇，兼顾不同频道和来源，防止大量新活动挤占其他来源。单篇最多输出4500 tokens，正文输入最多14000字符。
-- 新增每轮至多一次日本选稿批处理，单批最多6500输出tokens；审核通过后才有单篇生成调用，默认最多三篇。批次usage只记录一份，不按候选条目重复累计。
+- 同一版本成功后不重复生成；失败从五分钟起指数退避，最长24小时。默认每次最多处理三篇，兼顾不同频道和来源。单篇最终生成最多18000 tokens，正文输入最多14000字符；日本稿另有最多6000 tokens的核查计划调用和有界网页检索。
+- 每轮至多一次日本选稿批处理，单批最多16000输出tokens；审核通过后才生成正文。high实测有较多推理token，原9000预算曾返回incomplete，已增大预算；预算是上限，并不要求正文增长。单次HTTP读取超时300秒，采集任务总超时30分钟。高思考仍可能失败，保留旧文或待处理状态，不发布半截结果。批次usage只记录一份，不按候选条目重复累计。
 - 日本来源每15分钟检查，国内来源每12小时检查；源级调度基于数据库记录，进程重启不会重置频率。失败来源最多每小时重试一次（日本仍15分钟）。后台每15分钟唤醒，也可继续处理已入队的新活动；不意味着重复抓取国内来源。订阅端有自己的刷新周期。开票窗口与临近展会的单独加速监测尚未启用。
 - 密钥在 `/root/.config/anime-rss/env`，目录 0700、文件 0600，不进入 Git、RSS 或日志。可调整 `OPENCODE_BASE_URL`、`ANIME_MODEL`、`ANIME_REASONING`、`ANIME_RETENTION_DAYS`。
-- Contributor 数据政策遵循供应商条款；仅发送公开来源资料和编辑指令，不发送服务器配置、密钥或个人会话。
+- 模型及搜索仅接收公开来源资料、检索词和编辑指令，不发送服务器配置、密钥或个人会话；模型名称和用量留在内部数据库，不输出到RSS。
 - 当前没有 PostgreSQL 后端；单机试运行使用 SQLite，增加多节点或大量并发写入时再迁移存储层。
 
 ## 运维
@@ -62,11 +74,14 @@ uv run python -m rss_pipeline.anime collect --collect-channel events --force
 uv run python -m rss_pipeline.anime review --review-limit 20
 uv run python -m rss_pipeline.anime run --limit 3 --base-url https://tomy.wutsuu0577.sbs/feeds
 uv run python -m rss_pipeline.anime publish --base-url https://tomy.wutsuu0577.sbs/feeds
+uv run python -m rss_pipeline.anime rewrite --article-id ARTICLE_ID --base-url https://tomy.wutsuu0577.sbs/feeds
 systemctl status anime-rss-web anime-rss-collect.timer
 journalctl -u anime-rss-collect.service -n 30 --no-pager
 ```
 
 collect不调用AI；默认遵守源级频率。review只做日本选稿，不生成新资讯正文；`--review-limit`控制每批候选数。run先采集、选稿，再处理有限篇正文；`--process-channel events`只处理展会，不额外审核日本队列。publish仅重建本地XML。命令共享采集锁，HTTP服务独立只读。
+
+rewrite仅重写指定的已发布条目，保留GUID、原始发布时间与来源；失败保留旧正文。成功更新processed_at、ETag和lastBuildDate。RSS展示标签变更即时作用于历史条目；网站已存入本地的旧正文需要按相同GUID重新拉取更新，单纯只新增未知GUID不会刷新旧文章。
 
 `--sources /path/to/sources.json` 接收 name/url/channel 数组，channel 为 anime 或 events，可接入其他公开 RSS/Atom/RDF。`import-feed --file /path/to/events.xml --channel events --source-name 主办方` 可导入有明确来源的本地 feed，再通过 run 处理。
 

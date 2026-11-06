@@ -7,6 +7,11 @@ import pytest
 from rss_pipeline import anime, anime_editorial
 
 
+@pytest.fixture(autouse=True)
+def isolate_research_in_editorial_tests(monkeypatch):
+    monkeypatch.setattr(anime.anime_research, 'gather', lambda *args: {'names': [], 'sources': [], 'works': []})
+
+
 def seed(db, now, n=3):
     anime.ingest(db, [dict(source='日本测试媒体', channel='anime', title=f'作品{i} 新情报',
         excerpt='来源摘要', published_at=now-i, url=f'https://example.org/news/{i}') for i in range(n)], now, 30)

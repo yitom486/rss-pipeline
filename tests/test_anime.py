@@ -9,6 +9,11 @@ import pytest
 from rss_pipeline import anime
 
 
+@pytest.fixture(autouse=True)
+def isolate_research_in_transport_tests(monkeypatch):
+    monkeypatch.setattr(anime.anime_research, 'gather', lambda *args: {'names': [], 'sources': [], 'works': []})
+
+
 def candidate(now, url='https://example.org/news/1', channel='anime'):
     return dict(url=url, source='Example', channel=channel, title='新作', excerpt='新作の情報', published_at=now)
 
@@ -52,7 +57,7 @@ def test_success_persistence_and_reader_content(tmp_path, monkeypatch):
             return httpx.Response(403)
         payload = json.loads(req.content)
         calls.append(payload)
-        assert payload['reasoning']['effort'] == 'medium'
+        assert payload['reasoning']['effort'] == 'high'
         assert req.headers['x-opencode-session'].startswith('ses_anime_')
         assert json.loads(payload['input'])['input_scope'] == 'feed_excerpt'
         return httpx.Response(200, json={'status': 'completed', 'output': [
@@ -72,7 +77,8 @@ def test_success_persistence_and_reader_content(tmp_path, monkeypatch):
         assert item.findtext('title') == '中文标题'
         body = item.findtext('{' + anime.CONTENT + '}encoded')
         assert '<script>' not in body
-        assert 'AI 背景补充与解读' in body and '未读取全文' in body
+        assert '背景与解读' in body and '未读取全文' in body
+        assert 'AI 背景' not in body and '模型：' not in body
         assert ET.parse(output / 'events.xml').find('./channel/item') is None
         assert anime.publish(db, output, 'https://rss.example.org', now + 31 * 86400, 30) == 0
         assert ET.parse(output / 'anime.xml').find('./channel/item') is None
@@ -209,3 +215,21 @@ def test_channel_processing_fairness(tmp_path, monkeypatch):
         with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(403))) as client:
             anime.process(db, client, 2, now)
         assert processed == ['anime', 'events']
+
+
+def test_rewrite_failure_preserves_published_content_and_guid(tmp_path,monkeypatch):
+    now=int(time.time())
+    with anime.connect(tmp_path/'rewrite.db') as db:
+        anime.ingest(db,[candidate(now)],now,30)
+        original=json.dumps({k:'旧内容' for k in anime.FIELDS})
+        db.execute("UPDATE anime_articles SET result=?,model='old-model',processed_at=?,input_scope='feed_excerpt'",(original,now))
+        db.commit()
+        identity=db.execute('SELECT id FROM anime_articles').fetchone()[0]
+        monkeypatch.setattr(anime,'public_get',lambda *args:b'<article>new material</article>')
+        def fail(*args):raise anime.AIError('AI_HTTP_429')
+        monkeypatch.setattr(anime,'enrich',fail)
+        with httpx.Client() as client:
+            assert anime.process(db,client,1,now+10,article_id=identity)['failed']==1
+        row=db.execute('SELECT * FROM anime_articles').fetchone()
+        assert row['result']==original and row['model']=='old-model' and row['id']==identity
+        assert row['input_scope']=='feed_excerpt'

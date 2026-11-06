@@ -86,7 +86,7 @@ def review(db, client, now, limit=20):
     ids = {r['id'] for r in candidates}
     batch = hashlib.sha256('|'.join(sorted(ids)).encode()).hexdigest()[:24]
     try:
-        result, usage, model = request_json(client, PROMPT, payload, 'ses_anime_review_' + batch, 6500)
+        result, usage, model = request_json(client, PROMPT, payload, 'ses_anime_review_' + batch, 16000)
         rows = validate(result, ids, {r['id'] for r in [*recent, *selected]})
     except AIError as exc:
         # An invalid batch never partially approves articles; retry without publishing them.
