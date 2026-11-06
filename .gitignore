@@ -21,6 +21,7 @@ __pycache__/
 *.run.lock
 *.collect.lock
 *.process.lock
+*.ops-*.lock
 
 # Generated persistent reports
 reports/

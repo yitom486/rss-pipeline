@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily verified anime RSS database backup
+
+[Timer]
+OnCalendar=*-*-* 03:10:00 UTC
+RandomizedDelaySec=60
+Persistent=true
+Unit=anime-rss-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,273 @@
+"""Local operational state, verified SQLite backups, and bounded monitoring."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import tempfile
+import time
+
+import httpx
+
+DEFAULT_BACKUPS=Path('/root/.config/anime-rss/backups/daily')
+
+
+def schema(db):
+    db.executescript('''
+        CREATE TABLE IF NOT EXISTS anime_ops_runs (
+            name TEXT PRIMARY KEY, started_at INTEGER NOT NULL,
+            finished_at INTEGER, status TEXT NOT NULL, report TEXT);
+        CREATE TABLE IF NOT EXISTS anime_ops_backups (
+            filename TEXT PRIMARY KEY, created_at INTEGER NOT NULL,
+            verified_at INTEGER NOT NULL, bytes INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS anime_ops_alerts (
+            key TEXT PRIMARY KEY, severity TEXT NOT NULL, first_seen INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL, resolved_at INTEGER, detail TEXT NOT NULL,
+            last_logged_at INTEGER NOT NULL DEFAULT 0,
+            last_notified_at INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS anime_ops_monitor (
+            id INTEGER PRIMARY KEY CHECK(id=1), observed_since INTEGER NOT NULL,
+            checked_at INTEGER NOT NULL, delivery TEXT);
+    ''')
+
+
+def start_run(db,name,now):
+    db.execute('''INSERT INTO anime_ops_runs VALUES (?,?,NULL,'running',NULL)
+        ON CONFLICT(name) DO UPDATE SET started_at=excluded.started_at,
+        finished_at=NULL,status='running',report=NULL''',(name,now))
+    db.commit()
+
+
+def finish_run(db,name,report,now,status=None):
+    if status is None:
+        status='degraded' if report.get('failed',0) or report.get('editorial',{}).get('failed',0) else 'ok'
+    # Reports contain counts and safe codes, never raw credentials or inference payloads.
+    safe={k:report[k] for k in ('processed','failed','deferred_until','editorial','error','backup') if k in report}
+    db.execute('UPDATE anime_ops_runs SET finished_at=?,status=?,report=? WHERE name=?',
+               (now,status,json.dumps(safe,ensure_ascii=False),name))
+    db.commit()
+
+
+@contextmanager
+def track_worker(db,report,enabled=True):
+    if not enabled:
+        yield
+        return
+    start_run(db,'worker',int(time.time()))
+    try:
+        yield
+    except BaseException:
+        finish_run(db,'worker',{'error':'worker_run_failed'},int(time.time()),'failed')
+        raise
+    else:finish_run(db,'worker',report,int(time.time()))
+
+
+def batch_status(db,batch_id,now,retention):
+    batch=db.execute('SELECT * FROM anime_ingest_batches WHERE batch_id=? AND received_at>=?',
+                     (batch_id,now-retention*86400)).fetchone()
+    if not batch:return None
+    receipt=json.loads(batch['receipt'])
+    rows=[];totals={}
+    for ref in receipt['items']:
+        article=db.execute('''SELECT a.*,r.decision,r.reason,r.last_error AS review_error
+            FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON a.id=r.article_id
+            WHERE a.id=?''',(ref['articleId'],)).fetchone()
+        error=None;reason=None;processed=None
+        if not article or article['published_at']<now-retention*86400 or article['first_seen']<now-retention*86400:
+            version=db.execute('SELECT snapshot FROM anime_article_versions WHERE id=?',(ref['articleId'],)).fetchone()
+            old=json.loads(version['snapshot']) if version else None
+            state='published' if old and old.get('result') and old['published_at']>=now-retention*86400 and old['first_seen']>=now-retention*86400 else 'expired_or_superseded'
+            processed=old.get('processed_at') if old else None
+        elif article['result'] is not None:
+            state='published';processed=article['processed_at']
+        elif article['decision'] in ('skip','hold'):
+            state={'skip':'skipped','hold':'held'}[article['decision']];reason=article['reason']
+        elif article['last_error'] or article['decision']=='error':
+            state='retry_pending';error=article['last_error'] or article['review_error']
+        elif article['channel']=='anime' and article['decision'] is None:
+            state='awaiting_review'
+        else:state='queued'
+        totals[state]=totals.get(state,0)+1
+        rows.append({**ref,'state':state,'processedAt':processed,'reason':reason,'lastError':error})
+    pending=sum(totals.get(k,0) for k in ('retry_pending','awaiting_review','queued'))
+    return {'batchId':batch_id,'receivedAt':batch['received_at'],'counts':totals,
+            'settled':pending==0,'allPublished':all(r['state']=='published' for r in rows),'items':rows}
+
+
+def metrics(db,now):
+    mode=os.environ.get('ANIME_INTAKE_MODE','local')
+    queue=db.execute('''SELECT count(*) AS total,min(coalesce(a.upstream_received_at,a.first_seen)) AS oldest,
+        sum(CASE WHEN a.last_error IS NOT NULL OR r.decision='error' THEN 1 ELSE 0 END) AS errors
+        FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON a.id=r.article_id
+        WHERE a.result IS NULL AND (?!='push' OR a.intake_mode='push')
+        AND coalesce(r.decision,'') NOT IN ('skip','hold')''',(mode,)).fetchone()
+    worker=db.execute("SELECT * FROM anime_ops_runs WHERE name='worker'").fetchone()
+    backup_run=db.execute("SELECT * FROM anime_ops_runs WHERE name='backup'").fetchone()
+    backup=db.execute('SELECT * FROM anime_ops_backups ORDER BY verified_at DESC LIMIT 1').fetchone()
+    monitor=db.execute('SELECT * FROM anime_ops_monitor WHERE id=1').fetchone()
+    alerts=[dict(r) for r in db.execute('SELECT key,severity,first_seen,last_seen,detail FROM anime_ops_alerts WHERE resolved_at IS NULL')]
+    for alert in alerts:alert['detail']=json.loads(alert['detail'])
+    return {'checkedAt':now,'intakeMode':mode,
+        'queue':{'pending':queue['total'],'retrying':queue['errors'] or 0,
+                 'oldestReceivedAt':queue['oldest'],'oldestAgeSeconds':max(0,now-queue['oldest']) if queue['oldest'] is not None else 0},
+        'worker':dict(worker) if worker else None,
+        'backup':dict(backup) if backup else None,'backupRun':dict(backup_run) if backup_run else None,
+        'monitor':dict(monitor) if monitor else None,'activeAlerts':alerts,
+        'notifications':{'webhookConfigured':bool(os.environ.get('ANIME_ALERT_WEBHOOK'))}}
+
+
+def evaluate(snapshot,now,observed_since):
+    problems={};q=snapshot['queue']
+    if q['pending']>=100 or (q['pending'] and q['oldestAgeSeconds']>=3600):
+        problems['queue_backlog']=('critical' if q['oldestAgeSeconds']>=21600 else 'warning',q)
+    if q['retrying']>=3:problems['processing_failures']=('warning',{'retrying':q['retrying']})
+    worker=snapshot['worker']
+    if worker:
+        if worker['status']=='failed':problems['worker_failed']=('critical',{'finishedAt':worker['finished_at']})
+        reference=worker['started_at'] if worker['status']=='running' else worker['finished_at'] or worker['started_at']
+        limit=3000 if worker['status']=='running' else 600
+        if now-reference>limit:problems['worker_stale']=('critical',{'lastActivityAt':reference,'status':worker['status']})
+    elif now-observed_since>3000:problems['worker_stale']=('critical',{'status':'no_heartbeat'})
+    backup=snapshot['backup']
+    if (backup and now-backup['verified_at']>93600) or (not backup and now-observed_since>3600):
+        problems['backup_stale']=('critical',{'lastVerifiedAt':backup['verified_at'] if backup else None})
+    run=snapshot['backupRun']
+    if run and run['status']=='failed':problems['backup_failed']=('critical',{'finishedAt':run['finished_at']})
+    return problems
+
+
+def monitor(db,now,client=None):
+    previous=db.execute('SELECT * FROM anime_ops_monitor WHERE id=1').fetchone()
+    since=previous['observed_since'] if previous else now
+    problems=evaluate(metrics(db,now),now,since)
+    changed=set()
+    for key,(severity,detail) in problems.items():
+        old=db.execute('SELECT * FROM anime_ops_alerts WHERE key=?',(key,)).fetchone()
+        reopened=old is None or old['resolved_at'] is not None
+        if reopened or old['severity']!=severity:changed.add(key)
+        first=now if reopened else old['first_seen']
+        logged=0 if reopened else old['last_logged_at']
+        notified=0 if reopened or old['severity']!=severity else old['last_notified_at']
+        db.execute('''INSERT OR REPLACE INTO anime_ops_alerts VALUES (?,?,?,?,NULL,?,?,?)''',
+                   (key,severity,first,now,json.dumps(detail),logged,notified))
+    for old in db.execute('SELECT * FROM anime_ops_alerts WHERE resolved_at IS NULL').fetchall():
+        if old['key'] not in problems:
+            db.execute('UPDATE anime_ops_alerts SET resolved_at=? WHERE key=?',(now,old['key']))
+            changed.add(old['key'])
+    events=[];outgoing=[]
+    for alert in db.execute('SELECT * FROM anime_ops_alerts').fetchall():
+        active=alert['resolved_at'] is None
+        event='alert' if active else 'resolved'
+        data={'event':event,'key':alert['key'],'severity':alert['severity'],'detail':json.loads(alert['detail'])}
+        if alert['key'] in changed or (active and now-alert['last_logged_at']>=3600):
+            print(json.dumps({'service':'anime-rss','monitor':data},ensure_ascii=False))
+            db.execute('UPDATE anime_ops_alerts SET last_logged_at=? WHERE key=?',(now,alert['key']))
+            events.append(data)
+        if alert['key'] in changed or (active and (not alert['last_notified_at'] or now-alert['last_notified_at']>=21600)) or (not active and alert['last_notified_at']<alert['resolved_at']):
+            outgoing.append(data)
+    delivery='not_configured'
+    webhook=os.environ.get('ANIME_ALERT_WEBHOOK','')
+    if webhook:
+        delivery='idle'
+        if outgoing:
+            try:
+                from .material import _public_url
+                if not webhook.startswith('https://'):raise ValueError('HTTPS required')
+                _public_url(webhook)
+                headers={}
+                if os.environ.get('ANIME_ALERT_WEBHOOK_TOKEN'):
+                    headers['Authorization']='Bearer '+os.environ['ANIME_ALERT_WEBHOOK_TOKEN']
+                if client is None:
+                    with httpx.Client(timeout=10,follow_redirects=False) as sender:
+                        response=sender.post(webhook,json={'service':'anime-rss','events':outgoing},headers=headers)
+                else:response=client.post(webhook,json={'service':'anime-rss','events':outgoing},headers=headers)
+                response.raise_for_status()
+                if response.is_redirect:raise ValueError('Redirect not accepted')
+                delivery='sent'
+                for event in outgoing:
+                    db.execute('UPDATE anime_ops_alerts SET last_notified_at=? WHERE key=?',(now,event['key']))
+            except (httpx.HTTPError,ValueError,OSError):
+                delivery='failed'
+                print(json.dumps({'service':'anime-rss','error':'alert_delivery_failed'}))
+    db.execute('INSERT OR REPLACE INTO anime_ops_monitor VALUES (1,?,?,?)',(since,now,delivery))
+    db.commit()
+    return {'events':events,'active':len(problems),'delivery':delivery,'checkedAt':now}
+
+
+def verify_backup(path):
+    """Restore into an isolated temporary DB; never overwrite a running database."""
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as snapshot:
+        if snapshot.execute('PRAGMA integrity_check').fetchone()[0]!='ok':raise ValueError('backup_integrity_failed')
+        expected=snapshot.execute('SELECT count(*) FROM anime_articles').fetchone()[0]
+        fd,temp=tempfile.mkstemp(prefix='.restore-check-',suffix='.db',dir=path.parent)
+        os.close(fd)
+        try:
+            with closing(sqlite3.connect(temp)) as restored:
+                snapshot.backup(restored)
+                if restored.execute('PRAGMA integrity_check').fetchone()[0]!='ok':raise ValueError('restore_integrity_failed')
+                if restored.execute('SELECT count(*) FROM anime_articles').fetchone()[0]!=expected:raise ValueError('restore_row_count_mismatch')
+        finally:
+            for suffix in ('','-wal','-shm'):Path(temp+suffix).unlink(missing_ok=True)
+    return {'verified':True,'articles':expected}
+
+
+def backup(db,directory,now,retention=15):
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+    directory.chmod(0o700)
+    stamp=datetime.fromtimestamp(now,timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    target=directory/f'anime-{stamp}-{secrets.token_hex(4)}.db'
+    fd,temp=tempfile.mkstemp(prefix='.snapshot-',suffix='.db',dir=directory);os.close(fd)
+    try:
+        with closing(sqlite3.connect(temp)) as destination:
+            db.backup(destination)
+            destination.execute('PRAGMA journal_mode=DELETE')
+        result=verify_backup(Path(temp))
+        os.replace(temp,target);target.chmod(0o600)
+    finally:
+        for suffix in ('','-wal','-shm'):Path(temp+suffix).unlink(missing_ok=True)
+    db.execute('INSERT INTO anime_ops_backups VALUES (?,?,?,?)',(target.name,now,now,target.stat().st_size))
+    for path in directory.glob('anime-*.db'):
+        if path!=target and path.stat().st_mtime<now-retention*86400:path.unlink()
+    db.execute('DELETE FROM anime_ops_backups WHERE created_at<?',(now-retention*86400,))
+    db.commit()
+    return {'filename':target.name,'bytes':target.stat().st_size,**result}
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command',choices=['backup','verify-backup','monitor'])
+    parser.add_argument('--db',type=Path,default=Path('/root/rss-pipeline/anime.db'))
+    parser.add_argument('--env-file',type=Path,default=Path('/root/.config/anime-rss/env'))
+    parser.add_argument('--backup-dir',type=Path,default=DEFAULT_BACKUPS)
+    parser.add_argument('--file',type=Path)
+    args=parser.parse_args()
+    from .anime import connect,load_env
+    load_env(args.env_file)
+    if args.command=='verify-backup':
+        if not args.file:parser.error('--file is required')
+        print(json.dumps(verify_backup(args.file)));return
+    args.db.parent.mkdir(parents=True,exist_ok=True)
+    with args.db.with_suffix('.ops-'+args.command+'.lock').open('a') as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({'skipped':'already_running'}));return
+        with closing(connect(args.db)) as db:
+            if args.command=='monitor':report=monitor(db,int(time.time()))
+            else:
+                start_run(db,'backup',int(time.time()))
+                try:
+                    report=backup(db,args.backup_dir,int(time.time()),15)
+                    finish_run(db,'backup',{'backup':report},int(time.time()))
+                except Exception:
+                    finish_run(db,'backup',{'error':'backup_failed'},int(time.time()),'failed')
+                    print(json.dumps({'error':'backup_failed'}));raise SystemExit(1) from None
+            print(json.dumps(report,ensure_ascii=False))
+
+
+if __name__=='__main__':main()

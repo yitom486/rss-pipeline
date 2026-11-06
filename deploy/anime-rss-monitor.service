@@ -1,0 +1,13 @@
+[Unit]
+Description=Anime RSS queue and failure monitoring
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/rss-pipeline
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime_ops monitor
+TimeoutStartSec=45s
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

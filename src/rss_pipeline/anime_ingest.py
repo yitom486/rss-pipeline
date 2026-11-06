@@ -132,8 +132,9 @@ def accept(db,payload,now,retention):
         for item in items:
             row=db.execute('SELECT * FROM anime_articles WHERE url=?',(item['url'],)).fetchone()
             ids.append({'upstreamId':item['upstream']['id'],'articleId':row['id'],'sourceUrl':item['url']})
-            db.execute('''UPDATE anime_articles SET intake_mode='push',upstream_data=? WHERE id=?''',
-                       (json.dumps(item['upstream'],ensure_ascii=False),row['id']))
+            db.execute('''UPDATE anime_articles SET intake_mode='push',upstream_data=?,
+                upstream_received_at=CASE WHEN intake_mode!='push' OR upstream_received_at IS NULL THEN ? ELSE upstream_received_at END WHERE id=?''',
+                       (json.dumps(item['upstream'],ensure_ascii=False),now,row['id']))
             if item['images']:
                 db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=?',
                            (json.dumps(item['images'],ensure_ascii=False),now,row['id']))

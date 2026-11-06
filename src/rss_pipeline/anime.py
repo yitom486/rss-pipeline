@@ -20,7 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime, format_datetime
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qs
 from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 
@@ -31,7 +31,7 @@ from . import anime_sources
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
-from . import anime_web, anime_media, anime_ingest
+from . import anime_web, anime_media, anime_ingest, anime_ops
 from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -242,7 +242,7 @@ def connect(path):
                   'event_data': 'TEXT', 'publication_kind': "TEXT NOT NULL DEFAULT 'article'",
                   'revision': 'INTEGER NOT NULL DEFAULT 1', 'change_note': 'TEXT',
                   'source_published_at': 'INTEGER', 'source_type': 'TEXT', 'images': "TEXT NOT NULL DEFAULT '[]'", 'media_checked_at':'INTEGER NOT NULL DEFAULT 0',
-                  'intake_mode':"TEXT NOT NULL DEFAULT 'local'", 'upstream_data':'TEXT'}
+                  'intake_mode':"TEXT NOT NULL DEFAULT 'local'", 'upstream_data':'TEXT','upstream_received_at':'INTEGER'}
     for column, declaration in migrations.items():
         if column not in columns:
             db.execute(f'ALTER TABLE anime_articles ADD COLUMN {column} {declaration}')
@@ -252,7 +252,13 @@ def connect(path):
         id TEXT PRIMARY KEY, url TEXT NOT NULL, channel TEXT NOT NULL,
         published_at INTEGER NOT NULL, first_seen INTEGER NOT NULL,
         snapshot TEXT NOT NULL, archived_at INTEGER NOT NULL)''')
+    anime_ops.schema(db)
     anime_ingest.schema(db)
+    if 'upstream_received_at' not in columns:
+        db.execute("""UPDATE anime_articles SET upstream_received_at=(
+            SELECT min(b.received_at) FROM anime_ingest_batches b,json_each(b.receipt,'$.items') i
+            WHERE json_extract(i.value,'$.articleId')=anime_articles.id)
+            WHERE intake_mode='push'""")
     anime_web.schema(db)
     ai_schema(db)
     anime_editorial.schema(db)
@@ -353,6 +359,7 @@ def prune(db, now, retention):
     db.execute('DELETE FROM anime_lookup_cache WHERE expires_at<?', (now,))
     db.execute('DELETE FROM anime_page_cache WHERE expires_at<?', (now,))
     db.execute('DELETE FROM anime_ingest_batches WHERE received_at<?',(cutoff,))
+    db.execute('DELETE FROM anime_ops_alerts WHERE coalesce(resolved_at,last_seen)<?',(cutoff,))
     db.commit()
     return count
 
@@ -703,14 +710,19 @@ def make_handler(db_path, base, retention):
             self.end_headers()
             self.wfile.write(body)
 
+        def check_auth(self):
+            expected=os.environ.get('ANIME_INGEST_TOKEN','')
+            if not expected:
+                self.reply_json(503,{'error':'ingest_not_configured'});return False
+            scheme,_,provided=self.headers.get('Authorization','').partition(' ')
+            if scheme.lower()!='bearer' or not secrets.compare_digest(provided.encode(),expected.encode()):
+                self.reply_json(401,{'error':'unauthorized'});return False
+            return True
+
         def do_POST(self):
             if urlsplit(self.path).path!='/feeds/ingest':
                 return self.reply_json(404,{'error':'not_found'})
-            expected=os.environ.get('ANIME_INGEST_TOKEN','')
-            if not expected:return self.reply_json(503,{'error':'ingest_not_configured'})
-            scheme,_,provided=self.headers.get('Authorization','').partition(' ')
-            if scheme.lower()!='bearer' or not secrets.compare_digest(provided.encode(),expected.encode()):
-                return self.reply_json(401,{'error':'unauthorized'})
+            if not self.check_auth():return
             if self.headers.get('Transfer-Encoding'):
                 return self.reply_json(400,{'error':'use_content_length'})
             if self.headers.get('Content-Type','').split(';')[0].strip().lower()!='application/json':
@@ -741,6 +753,23 @@ def make_handler(db_path, base, retention):
 
         def do_GET(self, head=False):
             path = urlsplit(self.path).path
+            if path in ('/feeds/ingest/status','/feeds/ops'):
+                if not self.check_auth():return
+                query=parse_qs(urlsplit(self.path).query)
+                if path.endswith('/status') and (len(query.get('batchId',[]))!=1 or not 0<len(query['batchId'][0])<=200):
+                    return self.reply_json(422,{'error':'one_batchId_is_required'})
+                try:
+                    with sqlite3.connect(db_path.resolve().as_uri()+'?mode=ro',uri=True) as db:
+                        db.row_factory=sqlite3.Row
+                        db.execute('BEGIN')
+                        now=int(time.time())
+                        if path.endswith('/status'):
+                            result=anime_ops.batch_status(db,query['batchId'][0],now,retention)
+                        else:result={'retentionDays':retention,**anime_ops.metrics(db,now)}
+                    if result is None:return self.reply_json(404,{'error':'batch_not_found_or_expired'})
+                    return self.reply_json(200,result)
+                except sqlite3.Error:
+                    return self.reply_json(503,{'error':'storage_temporarily_unavailable'})
             if path == '/healthz':
                 body, kind = b'ok\n', 'text/plain; charset=utf-8'
             elif path in ('/feeds/all.xml', '/feeds/anime.xml', '/feeds/events.xml'):
@@ -878,7 +907,7 @@ def main():
     if args.command == 'rewrite' and not args.article_id:
         parser.error('rewrite requires --article-id')
     load_env(args.env_file)
-    retention = int(os.environ.get('ANIME_RETENTION_DAYS', '30'))
+    retention = int(os.environ.get('ANIME_RETENTION_DAYS', '15'))
     if os.environ.get('ANIME_INTAKE_MODE')=='push' and args.command in ('collect','run','media'):
         parser.error('Push intake is enabled: receive /feeds/ingest batches and use work; local collection is disabled')
     if not 1 <= retention <= 365 or not 0 <= args.limit <= 20 or not 1 <= args.review_limit <= 30:
@@ -907,6 +936,7 @@ def main():
                 print(json.dumps({'articles': [dict(r) for r in db.execute(
                     'SELECT channel,count(*) AS total,sum(result IS NOT NULL) AS processed FROM anime_articles GROUP BY channel')],
                     'intake_mode': os.environ.get('ANIME_INTAKE_MODE','local'),
+                    'retention_days':retention,
                     'provider_deferred_until': cooldown_until(db,now),
                     'website_requests': [dict(r) for r in db.execute('SELECT host,blocked_until,last_status,failures FROM anime_host_requests')],
                     'pending': [dict(r) for r in db.execute('''SELECT a.channel,count(*) AS total,min(a.published_at) AS oldest,max(a.published_at) AS newest
@@ -916,38 +946,40 @@ def main():
                     'sources': [dict(r) for r in db.execute('SELECT * FROM anime_source_checks')],
                     'editorial': [dict(r) for r in db.execute('SELECT decision,count(*) AS total FROM anime_editorial_reviews GROUP BY decision')]}, ensure_ascii=False))
                 return
-            report = {'pruned': prune(db, now, retention)}
-            if args.command in ('collect', 'run'):
-                sources = json.loads(args.sources.read_text()) if args.sources else DEFAULT_SOURCES
-                if any(s['channel'] not in ('anime', 'events') for s in sources):
-                    parser.error('Unknown source channel')
-                sources = [s for s in sources if args.collect_channel == 'all' or s['channel'] == args.collect_channel]
-                report['added'], report['sources'] = collect(db, client, sources, now, retention, args.force)
-                report['media']=refresh_media(db,client,2)
-            if args.command == 'media':
-                report['media']=refresh_media(db,client,args.limit)
-            if args.command == 'import-feed':
-                if not args.file:
-                    parser.error('--file is required for import-feed')
-                source = {'name': args.source_name, 'channel': args.channel, 'url': base + '/'}
-                report['added'] = ingest(db, parse_feed(args.file.read_bytes(), source), now, retention)
-            if args.command=='work':
-                first=process(db,client,min(1,args.limit),int(time.time()),args.process_channel)
-                report.update(first)
-            if (args.command in ('run', 'work', 'review') and args.process_channel in ('all', 'anime')
-                    and (args.command!='work' or report.get('processed',0)+report.get('failed',0)<args.limit)):
-                report['editorial'] = anime_editorial.review(db, client, now, args.review_limit)
-            if args.command in ('run','work'):
-                remaining=args.limit-(report.get('processed',0)+report.get('failed',0))
-                result=process(db,client,remaining,int(time.time()),args.process_channel)
-                for key,value in result.items():
-                    report[key]=report.get(key,0)+value if key in ('processed','failed') else value
-            if args.command == 'rewrite':
-                if not db.execute('SELECT 1 FROM anime_articles WHERE id=? AND result IS NOT NULL', (args.article_id,)).fetchone():
-                    parser.error('Published article not found')
-                report.update(process(db, client, 1, now, article_id=args.article_id))
-            report['published'] = publish(db, args.output, base, now, retention)
-            print(json.dumps(report, ensure_ascii=False))
+            report={}
+            with anime_ops.track_worker(db,report,enabled=args.command=='work'):
+                report['pruned'] = prune(db, now, retention)
+                if args.command in ('collect', 'run'):
+                    sources = json.loads(args.sources.read_text()) if args.sources else DEFAULT_SOURCES
+                    if any(s['channel'] not in ('anime', 'events') for s in sources):
+                        parser.error('Unknown source channel')
+                    sources = [s for s in sources if args.collect_channel == 'all' or s['channel'] == args.collect_channel]
+                    report['added'], report['sources'] = collect(db, client, sources, now, retention, args.force)
+                    report['media']=refresh_media(db,client,2)
+                if args.command == 'media':
+                    report['media']=refresh_media(db,client,args.limit)
+                if args.command == 'import-feed':
+                    if not args.file:
+                        parser.error('--file is required for import-feed')
+                    source = {'name': args.source_name, 'channel': args.channel, 'url': base + '/'}
+                    report['added'] = ingest(db, parse_feed(args.file.read_bytes(), source), now, retention)
+                if args.command=='work':
+                    first=process(db,client,min(1,args.limit),int(time.time()),args.process_channel)
+                    report.update(first)
+                if (args.command in ('run', 'work', 'review') and args.process_channel in ('all', 'anime')
+                        and (args.command!='work' or report.get('processed',0)+report.get('failed',0)<args.limit)):
+                    report['editorial'] = anime_editorial.review(db, client, now, args.review_limit)
+                if args.command in ('run','work'):
+                    remaining=args.limit-(report.get('processed',0)+report.get('failed',0))
+                    result=process(db,client,remaining,int(time.time()),args.process_channel)
+                    for key,value in result.items():
+                        report[key]=report.get(key,0)+value if key in ('processed','failed') else value
+                if args.command == 'rewrite':
+                    if not db.execute('SELECT 1 FROM anime_articles WHERE id=? AND result IS NOT NULL', (args.article_id,)).fetchone():
+                        parser.error('Published article not found')
+                    report.update(process(db, client, 1, now, article_id=args.article_id))
+                report['published'] = publish(db, args.output, base, now, retention)
+                print(json.dumps(report, ensure_ascii=False))
 
 
 if __name__ == '__main__':
