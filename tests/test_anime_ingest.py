@@ -156,3 +156,21 @@ def test_background_research_cannot_refetch_pushed_original(tmp_path,monkeypatch
     with anime.connect(tmp_path/'research.db') as db:
         with pytest.raises(ValueError,match='upstream_managed'):
             anime.research_get(db,None,'https://example.org/news?utm_source=search',{'url':'https://example.org/news','intake_mode':'push'})
+
+
+def test_svg_cover_and_inline_images_survive_ingestion_and_rss(tmp_path):
+    now=int(time.time());payload=batch(now)
+    svg='https://cdn.example.org/work-logo.SVG?signature=a%20b'
+    payload['items'][0]['coverUrl']=svg
+    payload['items'][0]['imageUrls']=[{'url':svg,'alt':'官方作品标志'},'https://cdn.example.org/visual.svg','https://cdn.example.org/fallback.png']
+    with anime.connect(tmp_path/'svg.db') as db:
+        assert anime_ingest.accept(db,payload,now,30)['added']==1
+        row=dict(db.execute('SELECT * FROM anime_articles').fetchone())
+        row.update(result=json.dumps({k:'正文' for k in anime.FIELDS}),processed_at=now)
+        body=anime.body_html(row)
+        assert body.count('<img ')==3 and svg in body and '<svg' not in body
+        root=anime.ET.fromstring(anime.render_feed([row],'anime','https://feeds.example.org',30))
+        media=root.findall('./channel/item/{'+anime_media.MEDIA+'}content')
+        assert len(media)==3 and media[0].attrib['type']=='image/svg+xml'
+        assert media[1].attrib['type']=='image/svg+xml'
+        assert root.find('./channel/item/{'+anime_media.MEDIA+'}thumbnail').attrib['url']==svg

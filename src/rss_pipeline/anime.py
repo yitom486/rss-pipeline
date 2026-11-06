@@ -648,6 +648,8 @@ def render_feed(rows, channel, base, retention=30):
             if index==0:
                 ET.SubElement(item,'{'+anime_media.MEDIA+'}thumbnail',url=image['url'])
             media=ET.SubElement(item,'{'+anime_media.MEDIA+'}content',url=image['url'],medium='image')
+            if urlsplit(image['url']).path.lower().endswith('.svg'):
+                media.set('type','image/svg+xml')
             if image.get('alt'):add(media,'{'+anime_media.MEDIA+'}description',image['alt'])
             add(media,'{'+anime_media.MEDIA+'}credit',row['source'])
         body = body_html(row)

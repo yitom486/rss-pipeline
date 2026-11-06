@@ -280,3 +280,11 @@
 - 离线uv run pytest -q：176 passed，覆盖认证/体积限制、全批校验与回滚、批次重试、URL去重、频道冲突、完整多图、推送不回抓、旧本地积压隔离与接管后不反复审核。
 - 公网真实接口：无认证401、非法batch422；使用既有真实已发报道及已有缓存原稿做交接验证，首次202（added=0、duplicates=1），同批重试200/replayed=true；没有引入虚构新闻。公网anime.xml继续HTTP200。
 - 部署后确认collect.timer disabled/inactive，process.timer enabled/active，web.service active。实际worker加载push模式后无新输入时正常返回processed=0、failed=0，不继续处理本地积压。另一台采集服务器尚需按ANIME_UPSTREAM_API.md配置接收地址与专用令牌；未声称跨服务器自动推送已经联调完成。
+
+
+## 上游 SVG 图片引用支持（2026-11-06）
+
+- 接收接口及RSS渲染支持上游SVG封面和正文图，去重后仍最多50张；保留签名查询参数、原图说明和图片顺序，Media RSS标记image/svg+xml。SVG作为外链img呈现，未接收或内联SVG源码，也未实现图片下载/转码/视觉筛选。
+- 本机历史自动选图仍过滤装饰SVG；上游明确指定的作品标志可正常保留。契约文档已更新，原认证令牌、模型配置和订阅地址保持。
+- uv run pytest -q：177 passed；新增SVG封面、正文SVG、PNG混合提交后完整入库及RSS输出的回归，覆盖大写扩展名与签名URL。
+- 已重启接收服务。公网验证首条SVG通过校验，第二条故意非法导致422/items[1]，数据库确认整批未落库，未向公开RSS引入测试新闻。最终显示仍由订阅端SVG支持和原图可访问性决定。

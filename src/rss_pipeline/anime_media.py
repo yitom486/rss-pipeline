@@ -9,7 +9,7 @@ MEDIA='http://search.yahoo.com/mrss/'
 MAX_IMAGES=3
 
 
-def safe_url(value,base='',filter_decorative=True):
+def safe_url(value,base='',filter_decorative=True,allow_svg=False):
     try:
         url=urljoin(base,value.strip())
         p=urlsplit(url)
@@ -21,7 +21,7 @@ def safe_url(value,base='',filter_decorative=True):
         try:
             if not ipaddress.ip_address(host).is_global:return ''
         except ValueError:pass
-        if (filter_decorative and re.search(r'logo|avatar|spacer|tracking|pixel|/ads/|favicon|placeholder|clear\.gif',p.path,re.I)) or p.path.lower().endswith('.svg'):
+        if (filter_decorative and re.search(r'logo|avatar|spacer|tracking|pixel|/ads/|favicon|placeholder|clear\.gif',p.path,re.I)) or (not allow_svg and p.path.lower().endswith('.svg')):
             return ''
         return url
     except (ValueError,AttributeError):
@@ -76,5 +76,5 @@ def images(row):
     try:
         data=json.loads(dict(row).get('images') or '[]')
         if not isinstance(data,list):return []
-        return [x for x in data if isinstance(x,dict) and safe_url(x.get('url',''),filter_decorative=False)][:50]
+        return [x for x in data if isinstance(x,dict) and safe_url(x.get('url',''),filter_decorative=False,allow_svg=True)][:50]
     except (ValueError,TypeError):return []

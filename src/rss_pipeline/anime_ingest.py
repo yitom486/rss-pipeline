@@ -96,7 +96,7 @@ def prepare(payload,now,retention):
                 # Validate without changing signed image query strings.
                 public_url(image)
                 from .anime_media import safe_url
-                if not safe_url(image,filter_decorative=False):raise BatchError('invalid_image_url_or_unsupported_svg')
+                if not safe_url(image,filter_decorative=False,allow_svg=True):raise BatchError('invalid_image_url')
                 image=image.strip()
                 if image in seen_images:
                     for existing in pictures:
