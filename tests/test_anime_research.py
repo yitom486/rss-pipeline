@@ -116,17 +116,22 @@ def test_verified_common_name_is_used_and_models_are_not_rendered(tmp_path,monke
     assert '</p><p>目前只公布' in body
 
 
-@pytest.mark.parametrize('bad', ['unknown_source','invented_name'])
-def test_unknown_references_and_unverified_names_are_rejected(monkeypatch,bad):
+@pytest.mark.parametrize('bad', ['unknown_source','unverified_name'])
+def test_unknown_fact_sources_rejected_but_editorial_name_translation_allowed(monkeypatch,bad):
     monkeypatch.setenv('OPENCODE_API_KEY','test-only')
     value=item(int(time.time()))
     value['research']={'works':['架空の作品'],'names':[], 'sources':[
         {'source_id':'R1','url':'https://example.org/1','title':'作品资料','text':'原文资料里只有架空作品这个名字'}]}
     data=dict(title_zh='标题',summary='摘要',background='',analysis='',sources_used=[],name_choices=[])
     if bad=='unknown_source':data['sources_used']=['R999']
-    else:data['name_choices']=[{'original':'架空の作品','translated':'凭空创造的译名','source_id':'R1'}]
+    else:data['name_choices']=[{'original':'架空の作品','translated':'作品的自然直译','source_id':'R1'}]
     with httpx.Client(transport=httpx.MockTransport(lambda req:answer(data))) as client:
-        with pytest.raises(AIError):anime.enrich(client,value,'正文','article')
+        if bad=='unknown_source':
+            with pytest.raises(AIError):anime.enrich(client,value,'正文','article')
+        else:
+            result,_,_=anime.enrich(client,value,'正文','article')
+            assert result['name_choices'][0]['verification']=='editorial_translation'
+            assert result['references']==[]
 
 
 def test_chinese_event_list_does_not_trigger_irrelevant_research(tmp_path):

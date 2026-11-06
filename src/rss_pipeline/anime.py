@@ -32,7 +32,7 @@ from . import anime_sources
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
-from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site, anime_retry, anime_rich
+from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site, anime_retry, anime_rich, anime_names
 from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -72,12 +72,13 @@ language为ja时翻译日文，其他外语译为中文；language为zh时不翻
 summary准确概括来源事实，保留作品名、日期、制作方等重要细节。background只补足与本条新闻直接相关的原作、前作、制作职务或术语背景，可使用research中实际取得的资料。
 analysis解释这些信息对理解作品或发布安排有什么意义，讲具体联系与限制；推断要有事实支撑并使用合适的限定词，不要每句机械地以“推测”开头。
 没有可靠资料或实质信息时background、analysis可以为空，不要输出“来源未提供更多背景”占位句。high思考不等于增加没有依据的内容。
-research.names为精确匹配的社区常用译名，不是官方译名认证。优先采用research.sources中可核实的官方中文名，否则参考常用译名；无法确认时保留原名。name_choices写出采用的译名及对应source_id，译名必须能在对应资料中找到。
+research.names为社区常用译名参考，不是官方认证。已有可靠中文名优先；普通名称允许根据原文自然翻译，不必为每个译名找到逐字一致的网页证据，也不要为了凑证据搜索不相关内容。人名、机构名、专业词或作品名拿不准时保留原文，不要因此拒绝整理整篇。未经核实的译法不称为官方译名。
+name_choices可返回空数组；如填写，每项original/translated为原名与采用的称呼，kind为work/person/organization/term/ordinary，confidence为high或low。仅有实际译名证据时填写source_id，没有则null；低信心或不宜翻译的专名直接使用原文。普通直译不属于补充事实引用，sources_used仍只能填写实际存在的资料编号。
 只引用research实际给出的来源ID；sources_used只列对背景、译名或解读有贡献的资料。搜索摘要不等于读过全文，不能把多个无关作品或不同季混为一谈。正文不写[R1]等内部编号，页面会统一列参考资料。
 input_scope为feed_excerpt时只据取得的来源摘要写新闻，不声称读过原报道全文；研究补读不能替代未取得的新闻事实。input_scope为event_listing时是聚合线索，不冒充官方公告；页面会单独显示资料范围说明。
 publication_kind为discovery时只是新收录活动，不能声称主办方刚刚公布；活动日期不等于新闻发布日期。
 change_note若非空，要说明资料变化，不把聚合站变化说成已经官方确认。不推测票价或开票安排。
-日文作品名不确定官方中译时保留原名。日期和时区别自行换算或补全年份。
+作品名、人名、专业词不确定如何翻译时保留原文；自然直译不能标为官方译名。日期和时区别自行换算或补全年份。
 严格区分续作制作决定、新企划启动、重播与周年纪念活动，不能把重播或周年商品写成续作确定。
 source_type为official表示发行方官方来源；media表示媒体报道，不能声称已独立核验未读取的官方原文。
 漫展必须保留变更/取消/延期等状态，未确认的安排明确说未确认。不输出原始HTML。
@@ -415,32 +416,19 @@ def enrich(client, item, material, scope):
         raise AIError('AI_invalid_output_fields')
     used = result.get('sources_used', [])
     choices = result.get('name_choices', [])
-    if not isinstance(used,list) or not isinstance(choices,list):
+    if not isinstance(used,list):
         raise AIError('AI_invalid_research_references')
     available = {s['source_id']: s for s in [*research.get('names',[]),*research.get('sources',[])]}
     if any(not isinstance(s,str) or s not in available for s in used):
         raise AIError('AI_unknown_research_reference')
-    names = {s['original']: s for s in research.get('names',[])}
-    for choice in choices:
-        if not isinstance(choice,dict):
-            raise AIError('AI_invalid_name_choice')
-        original, translated, source_id = choice.get('original'), choice.get('translated'), choice.get('source_id')
-        anchors = [*research.get('works',[]), *names, item['title'], item['excerpt'], material]
-        grounded = isinstance(original,str) and len(anime_research.name_key(original)) > 1 and any(
-            anime_research.name_key(original) in anime_research.name_key(anchor) for anchor in anchors)
-        if (not grounded
-            or not isinstance(translated,str) or not 0<len(translated.strip())<=150
-            or not isinstance(source_id,str) or source_id not in available):
-            raise AIError('AI_invalid_name_choice')
-        source = available[source_id]
-        evidence = source.get('text','') + source.get('title','') + source.get('translated','')
-        if anime_research.norm(translated) not in anime_research.norm(evidence):
-            raise AIError('AI_unverified_name_choice')
-        names[original] = {'original':original,'translated':translated,'source_id':source_id}
+    names,replacements,name_warnings=anime_names.resolve(choices,research)
     if os.environ.get('ANIME_RICH_REQUIRED')=='1' and 'body_blocks' not in result:raise AIError('AI_missing_article_body')
     blocks=anime_rich.validate(result['body_blocks'],image_candidates) if 'body_blocks' in result else None
     result = {k: result[k].strip() for k in FIELDS}
     if blocks is not None:result['body_blocks']=blocks
+    for translated,original in replacements:
+        for key in FIELDS:result[key]=result[key].replace(translated,original)
+        if blocks is not None:result['body_blocks']=anime_rich.transform(result['body_blocks'],lambda text:text.replace(translated,original))
     reader_text = '\n'.join(result[k] for k in FIELDS)+'\n'+json.dumps(blocks or [],ensure_ascii=False)
     source_text = item['title'] + '\n' + item['excerpt'] + '\n' + material
     brands = re.findall(r'\b(?:deepseek|opencode|muse[- ]?spark|gpt[- ]?\d[^\s，。]*)\b', reader_text, re.I)
@@ -457,13 +445,14 @@ def enrich(client, item, material, scope):
         if blocks is not None:
             if name['original'] in json.dumps(result['body_blocks'],ensure_ascii=False) or name['translated'] in json.dumps(result['body_blocks'],ensure_ascii=False):applied=True
             result['body_blocks']=anime_rich.transform(result['body_blocks'],lambda text:text.replace(name['original'],name['translated']))
-        if applied or any(name['translated'] in result[k] for k in FIELDS):
+        if name.get('source_id') in available and (applied or any(name['translated'] in result[k] for k in FIELDS)):
             used.append(name['source_id'])
     if payload['language'] == 'zh':
         result['title_zh'] = item['title']
     result['references'] = [{k:available[s].get(k) for k in ('source_id','title','url','access','authority')}
                             for s in dict.fromkeys(used)]
     result['name_choices'] = list(names.values())
+    result['name_diagnostics']=name_warnings
     for key in FIELDS:result[key]=clean_reader_text(result[key])
     if blocks is not None:result['body_blocks']=anime_rich.transform(result['body_blocks'],clean_reader_text)
     return result, usage, model
