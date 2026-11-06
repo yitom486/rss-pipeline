@@ -679,7 +679,10 @@ def collect(db, client, sources, now, retention, force=False):
         if previous and not force:
             if previous['status'] not in ('ok', 'stale', 'empty_feed'):
                 interval = min(interval, 3600)
-            if previous['checked_at'] + interval > now:
+            # The timer randomizes each start by 0-30s. A slightly earlier next
+            # start must not turn a fifteen-minute source into a thirty-minute one.
+            tolerance = 45 if source['channel'] == 'anime' and interval == 900 else 0
+            if previous['checked_at'] + interval - tolerance > now:
                 checks.append({'source': source['name'], 'status': 'not_due',
                                'next_check': previous['checked_at'] + interval})
                 continue

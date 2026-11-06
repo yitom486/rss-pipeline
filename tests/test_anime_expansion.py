@@ -66,6 +66,18 @@ def test_source_schedule_independent_from_processing(tmp_path, monkeypatch):
         assert len(calls) == 5
 
 
+def test_fifteen_minute_timer_jitter_does_not_skip_a_source(tmp_path,monkeypatch):
+    now=int(time.time());calls=[]
+    monkeypatch.setattr(anime,'public_get',lambda client,url:(calls.append(url) or b'<rss><channel/></rss>'))
+    sources=[dict(name='日本测试源',channel='anime',url='https://example.org/feed')]
+    with anime.connect(tmp_path/'jitter.db') as db,httpx.Client() as client:
+        anime.collect(db,client,sources,now,30)
+        anime.collect(db,client,sources,now+600,30)
+        assert len(calls)==1
+        anime.collect(db,client,sources,now+899,30)
+        assert len(calls)==2
+
+
 def test_migrate_previous_database_and_preserve_success(tmp_path):
     path = tmp_path / 'old.db'
     with sqlite3.connect(path) as db:
