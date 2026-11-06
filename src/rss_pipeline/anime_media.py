@@ -74,6 +74,10 @@ def extract(raw,url,source):
 def images(row):
     import json
     try:
+        result=json.loads(dict(row).get('result') or '{}')
+        if result.get('body_blocks'):
+            from .anime_rich import selected_images
+            return selected_images(row)
         data=json.loads(dict(row).get('images') or '[]')
         if not isinstance(data,list):return []
         return [x for x in data if isinstance(x,dict) and safe_url(x.get('url',''),filter_decorative=False,allow_svg=True)][:50]

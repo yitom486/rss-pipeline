@@ -72,11 +72,15 @@ def article_payload(row):
     if refs:
         parts.append('### 参考资料')
         parts.extend('- ['+md_text(ref.get('title') or '参考资料')+'](<'+md_url(ref['url'])+'>)' for ref in refs if isinstance(ref,dict) and isinstance(ref.get('url'),str) and urlsplit(ref['url']).scheme in ('http','https'))
+    markdown='\n\n'.join(parts)
+    if result.get('body_blocks'):
+        from .anime_rich import render
+        markdown=render(row)[0]
     return {'id':'urn:sha256:'+row['id'],'channel':row['channel'],
         'title':row['title'] if row.get('language')=='zh' else result['title_zh'],
         'sourceUrl':source,'sourceName':row['source'],'publishedAt':iso(row['published_at']),
         'processedAt':iso(row['processed_at']),'coverUrl':pictures[0]['url'] if pictures else None,
-        'markdown':'\n\n'.join(parts),'html':anime.body_html(row),
+        'markdown':markdown,'html':anime.body_html(row),
         'images':[{'url':p['url'],'alt':p.get('alt',''),'role':'cover' if i==0 else 'inline'} for i,p in enumerate(pictures)],
         'references':refs}
 

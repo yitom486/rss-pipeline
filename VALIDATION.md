@@ -360,3 +360,13 @@
 - 提供failures查询与显式requeue --article-id / anime_site requeue --event-id；人工恢复不删除错误历史，原稿/成品/错误记录继续遵守15天保留。认证ops和批次状态区分archived_failed，settled不代表全部发布。只读诊断及人工恢复不占处理批次文件锁。
 - 完整离线回归241项通过，验证超过原批量上限持续处理9条、慢任务不阻塞其他路补位、整理及HTTP投递恰好3次后停止、每次失败留痕、历史任务归档幂等、告警最多3次、归档重推预算不重置、人工恢复保留历史、心跳及归档状态可观察。
 - 部署前约65MB一致性备份并恢复验证，更新process服务为--drain/TimeoutStartUSec=infinity，恢复timer，未重启ACP或改变模型。真实服务运行中显示累计处理及失败心跳，网站pending0/retrying0/archived0，RSS与认证ops均HTTP200；仍在继续处理剩余队列。
+
+## 引用导读、结构化正文与必要配图（2026-11-06）
+
+- 用户要求每篇以两三句话导读引用块开头，再写充分的事实正文与必要背景；下游支持Markdown。本机新增body_blocks受约束结构（段落/小标题/列表/表格/引用/图片ID），统一生成Markdown及安全HTML，不再把导读当唯一正文。生产ANIME_RICH_REQUIRED=1，缺失正文按原有三次尝试归档规则处理，旧稿继续兼容，不批量重算。
+- 采集输入新增元数据解析保存：contentStatus、contentBlocks、version类型校验及图注/版权/位置上下文/尺寸。full/partial/excerpt分别处理，部分正文明确标记；模型取得来源说明与候选图片，最终只引用存在的图片ID。不把上游version的字段接收说成已完成全部原稿修订策略。真实最新旧批次尚无结构化块，新格式接收与渲染通过离线样例验证。
+- 图片规则过滤分享图标/广告/装饰小图/重复尺寸及无任何说明或上下文的裸图链，不按CDN或SVG一刀切。只展示选图，Markdown、RSS HTML、Media RSS、封面及images数组一致；图注只依据原caption/alt翻译，单有邻近正文不允许编造视觉描述，未接入视觉识图。原版权说明保留。
+- 上游正文仍限60000字符，移除最终生成前静默截为30000字符的旧逻辑。译名、引用来源与公开行文校验也覆盖新正文块，模型名或AI认为等身份话术仍拒绝；三路/单ACP/最多三次尝试/15天保留不变。
+- 完整uv run pytest -q：253 passed。新增12项图文行为验证，含导读位置、重点/代码安全、GFM表格、穿插配图、图注版权、未知图片/非法块拒绝、脚本和任意链接转义、partial元数据、正文身份校验和超过30000字符材料不截尾。
+- 部署前约65MB一致性备份并恢复验证。当前无在途批次时暂停调度，用真实Dragon Ball Super: Beerus已发稿在私有DB副本经现有ACP/high生成成功：processed1/failed0，12个正文块含表格/图片/列表/引用。核对原稿，对原文相互矛盾的电视与网络播出间隔明确保留不确定性，补回原文明确的图片版权。
+- 验证线上原稿全行指纹未变化后，同事务写回结果及发送任务，保留GUID与原发布时间、递增成品版本。网站返回成功确认delivered1/failed0；本机RSS200，目标稿以blockquote开头，有table/figcaption、只1张选图，无模型身份标签。网站pending0/retrying0/archived0。更新处理服务并恢复timer，ACP未重启；前端实际渲染未另做浏览器验收。预览reports/anime-rich-preview.md。

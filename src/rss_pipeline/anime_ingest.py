@@ -81,6 +81,10 @@ def prepare(payload,now,retention):
             excerpt=text(row.get('excerptOriginal'),'excerptOriginal',6000,False)
             content=text(row.get('contentText'),'contentText',60000,False)
             if not content and not excerpt:raise BatchError('content_or_excerpt_required')
+            if row.get('contentStatus') not in (None,'full','partial','excerpt'):raise BatchError('invalid_content_status')
+            if row.get('version') is not None and (type(row['version']) is not int or not 0<=row['version']<=9007199254740991):raise BatchError('invalid_version')
+            blocks=row.get('contentBlocks',[])
+            if not isinstance(blocks,list) or len(blocks)>2000 or any(not isinstance(b,dict) for b in blocks):raise BatchError('invalid_content_blocks')
             text(row.get('id'),'id',256)
             text(row.get('titleHintZh'),'titleHintZh',1000,False)
             tags=row.get('tags',[])
@@ -91,8 +95,16 @@ def prepare(payload,now,retention):
             if row.get('coverUrl'):media=[row['coverUrl'],*media]
             pictures=[];seen_images=set()
             for image in media:
-                alt=''
-                if isinstance(image,dict):alt=text(image.get('alt'),'image_alt',1000,False);image=image.get('url')
+                alt='';metadata={}
+                if isinstance(image,dict):
+                    alt=text(image.get('alt'),'image_alt',1000,False)
+                    for key,limit in [('id',256),('captionOriginal',2000),('creditOriginal',1000),('contextBefore',2000),('contextAfter',2000),('origin',100)]:
+                        if key in image:metadata[key]=text(image.get(key),'image_'+key,limit,False)
+                    for key in ('width','height'):
+                        if key in image and image[key] is not None:
+                            if type(image[key]) is not int or not 0<=image[key]<=100000:raise BatchError('invalid_image_dimensions')
+                            metadata[key]=image[key]
+                    image=image.get('url')
                 # Validate without changing signed image query strings.
                 public_url(image)
                 from .anime_media import safe_url
@@ -100,15 +112,17 @@ def prepare(payload,now,retention):
                 image=image.strip()
                 if image in seen_images:
                     for existing in pictures:
-                        if existing['url']==image and not existing['alt']:existing['alt']=alt
+                        if existing['url']==image:
+                            if not existing['alt']:existing['alt']=alt
+                            existing.update(metadata)
                     continue
                 seen_images.add(image)
-                pictures.append({'url':image,'alt':alt,'role':'cover' if not pictures else 'inline','source_url':url,'source':source.get('name','')})
+                pictures.append({'url':image,'alt':alt,'role':'cover' if not pictures else 'inline','source_url':url,'source':source.get('name',''),**metadata})
             if len(pictures)>MAX_IMAGES:raise BatchError('too_many_images_including_cover')
             result.append(dict(url=url,source=text(source.get('name'),'source_name',200),
                 source_type='media',channel=row['channel'],title=title,excerpt=excerpt,
                 published_at=date,language=language,material=content or excerpt,
-                input_scope='article' if content else 'feed_excerpt',images=pictures,upstream=row))
+                input_scope='feed_excerpt' if row.get('contentStatus')=='excerpt' or not content else 'article_partial' if row.get('contentStatus')=='partial' else 'article',images=pictures,upstream=row))
         except BatchError as exc:raise BatchError(f'items[{i}]:{exc}',exc.status) from None
     return batch_id,result
 

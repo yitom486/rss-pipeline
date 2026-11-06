@@ -141,4 +141,6 @@ status = httpx.get(
 整理后端已切换常驻OpenCode 2 ACP；这不改变上游JSON契约、原推送令牌、三个RSS地址或15天保留规则。认证ops接口的aiBackend现为acp，依然以批次逐条状态判断发布结果。
 # 成品主动推送补充
 
+新版可附带contentStatus(full/partial/excerpt)、contentBlocks数组、非负整数version及imageUrls对象中的id/alt/captionOriginal/creditOriginal/contextBefore/contextAfter/origin/width/height。正文仍通过contentText提供。本机保存素材元数据并负责图片筛选、图注与最终Markdown排版，详见ANIME_RICH_ARTICLES.md。图片数量上限和接口鉴权不变。
+
 采集端继续照现有原稿接口提交，无需调整模型或采集职责。接收机已加入整理完成后的[网站成品推送接口契约](ANIME_SITE_PUSH.md)；网站需提供 HTTPS 接口和独立 token。RSS 入口继续保留，批次 siteDelivery 与资讯发布状态分开记录。
