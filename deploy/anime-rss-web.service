@@ -1,5 +1,5 @@
 [Unit]
-Description=Anime RSS read-only HTTP service
+Description=Anime RSS feeds and authenticated upstream ingestion
 After=network.target
 
 [Service]

@@ -1,5 +1,6 @@
 """Evidence-limited editorial selection before translating Japanese candidates."""
 import time
+import os
 import hashlib
 import json
 
@@ -76,11 +77,12 @@ def review(db, client, now, limit=20):
         FROM anime_articles a
         LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
         WHERE a.channel='anime' AND a.result IS NULL
+        AND (?!='push' OR a.intake_mode='push')
         AND (r.article_id IS NULL OR (r.decision='error' AND r.next_retry<=?)
              OR (r.policy_version<? AND r.decision IN ('skip','hold')
                  AND r.duplicate_of IS NULL AND a.published_at>=?))
         ) ORDER BY source_rank,CASE WHEN source_type='official' THEN 0 ELSE 1 END,published_at DESC
-        LIMIT ?''', (now, POLICY_VERSION, now-86400, limit)).fetchall()
+        LIMIT ?''', (os.environ.get('ANIME_INTAKE_MODE','local'),now, POLICY_VERSION, now-86400, limit)).fetchall()
     report = {'reviewed': 0, 'approved': 0, 'skipped': 0, 'held': 0, 'failed': 0}
     if not candidates:
         return report
