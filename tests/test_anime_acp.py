@@ -1,0 +1,223 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+
+import httpx
+import pytest
+
+from rss_pipeline import anime,anime_acp,anime_ai,material
+
+FAKE=r'''
+import os,sys,json
+sessions={};count=0;pending=None
+log=os.environ['FAKE_LOG']
+def send(x):print(json.dumps(x),flush=True)
+def result(i,x):send({'jsonrpc':'2.0','id':i,'result':x})
+def options(s):return [{'id':'model','currentValue':s['model'],'options':[{'value':'opencode-go/deepseek-v4.1-flash'}]},{'id':'effort','currentValue':s['effort'],'options':[{'value':'high'}]}]
+def update(s,x):send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':s,'update':x}})
+def finish(s,i,data):
+ update(s,{'sessionUpdate':'agent_thought_chunk','content':{'type':'text','text':'DO_NOT_PUBLISH_REASONING'}})
+ update(s,{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'处理完成。\n```json\n'+json.dumps(data)+'\n```'}})
+ result(i,{'stopReason':'end_turn','usage':{'inputTokens':12,'outputTokens':7}})
+for line in sys.stdin:
+ m=json.loads(line);method=m.get('method');p=m.get('params',{});i=m.get('id')
+ with open(log,'a') as f:f.write(json.dumps({'method':method,'sessionId':p.get('sessionId'),'id':i})+'\n')
+ if method=='initialize':result(i,{'protocolVersion':1,'agentInfo':{'version':'2.0.fake'}})
+ elif method=='session/list':result(i,{'sessions':[]})
+ elif method=='session/new':
+  count+=1;s='session-'+str(count);sessions[s]={'model':'opencode-go/deepseek-v4.1-flash','effort':'default'}
+  result(i,{'sessionId':s,'configOptions':options(sessions[s])})
+ elif method=='session/set_config_option':
+  s=sessions[p['sessionId']];s[p['configId']]=p['value']
+  if os.environ.get('FAKE_BAD_EFFORT') and p['configId']=='effort':s['effort']='low'
+  result(i,{'configOptions':options(s)})
+ elif method=='session/prompt':
+  s=p['sessionId'];data=json.loads(p['prompt'][0]['text'].split('输入JSON资料：\n')[1]);mode=data.get('mode')
+  pending=(s,i,data)
+  if mode=='429':update(s,{'sessionUpdate':'session_info_update','_meta':{'opencode/retry':{'error':{'status':429,'message':'private provider message'}}}})
+  elif mode=='timeout':pass
+  elif mode=='broken':print('not-json',flush=True)
+  elif mode=='exit':sys.exit(2)
+  elif mode=='deny_then_complete' and sessions[s].get('repaired'):
+   finish(s,i,{'value':'recovered'});pending=None
+  elif mode in ('permission','fetch','deny_then_complete'):
+   call={'toolCallId':'tool-1','kind':'fetch' if mode=='fetch' else 'execute','rawInput':{'url':'https://example.org/background'} if mode=='fetch' else {'command':'cat /secret'}}
+   send({'jsonrpc':'2.0','id':'permission','method':'session/request_permission','params':{'sessionId':s,'toolCall':call,'options':[{'optionId':'once','kind':'allow_once'},{'optionId':'reject','kind':'reject_once'}]}})
+  else:finish(s,i,{'value':data.get('value'),'session':s,'_acp_sources':[{'url':'https://forged.example.org/'}]});pending=None
+ elif not method and i=='permission':
+  s,original,data=pending;mode=data['mode']
+  if mode=='deny_then_complete':
+   sessions[s]['repaired']=True;result(original,{'stopReason':'cancelled'});pending=None;continue
+  if mode=='fetch':
+   update(s,{'sessionUpdate':'tool_call','toolCallId':'tool-1','kind':'fetch','rawInput':{'url':'https://example.org/background'},'status':'in_progress'})
+   update(s,{'sessionUpdate':'tool_call_update','toolCallId':'tool-1','status':'completed','content':[{'type':'content','content':{'type':'text','text':'已取得的公开资料：常用译名为拉面赤猫。'}}]})
+  finish(s,original,{'permission':m.get('result',{}),'value':1});pending=None
+ elif method=='session/cancel':
+  if pending:
+   s,original,data=pending;result(original,{'stopReason':'cancelled'});pending=None
+ elif method=='session/delete':sessions.pop(p['sessionId'],None);result(i,{})
+'''
+
+
+def client(tmp_path,monkeypatch,bad_effort=False):
+    path=tmp_path/'fake.py';path.write_text(FAKE)
+    log=tmp_path/'protocol.jsonl';env={**os.environ,'FAKE_LOG':str(log)}
+    if bad_effort:env['FAKE_BAD_EFFORT']='1'
+    return anime_acp.ACPProcess(tmp_path,env,binary=[shutil.which('uv'),'run','--no-project','python',str(path)]),log
+
+
+def generate_request(**payload):
+    return {'instructions':'输出JSON','payload':payload,'key':'ses_anime_test','max_output_tokens':18000}
+
+
+def test_one_process_handles_isolated_sessions_and_never_returns_thoughts_or_forged_sources(tmp_path,monkeypatch):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch)
+        try:
+            a,usage,model=await acp.generate(generate_request(value='one'))
+            pid=acp.process.pid
+            b,_,_=await acp.generate(generate_request(value='two'))
+            assert acp.process.pid==pid and a['session']!=b['session']
+            assert a['value']=='one' and b['value']=='two'
+            assert a['_acp_sources']==[] and 'DO_NOT_PUBLISH_REASONING' not in json.dumps(a)
+            assert usage['transport']=='acp' and usage['effort']=='high'
+            assert model=='deepseek-v4.1-flash'
+            calls=[json.loads(x) for x in log.read_text().splitlines()]
+            assert sum(x['method']=='initialize' for x in calls)==1
+            assert sum(x['method']=='session/delete' for x in calls)==2
+        finally:await acp.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode,code',[('429','AI_HTTP_429'),('timeout','AI_ACP_timeout'),('broken','AI_ACP_connection_lost'),('exit','AI_ACP_connection_lost')])
+def test_failures_cancel_or_clean_session_and_do_not_publish_raw_errors(tmp_path,monkeypatch,mode,code):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch)
+        try:
+            with pytest.raises(anime_ai.AIError,match=code) as caught:await acp.generate(generate_request(mode=mode),timeout=0.15)
+            assert 'private provider message' not in str(caught.value)
+            calls=[json.loads(x) for x in log.read_text().splitlines()]
+            assert any(x['method']=='session/cancel' for x in calls) if mode in ('429','timeout') else True
+        finally:await acp.close()
+    asyncio.run(run())
+
+
+def test_permission_rejects_shell_and_records_only_completed_public_fetch(tmp_path,monkeypatch):
+    monkeypatch.setattr(material,'_public_url',lambda url:None)
+    async def run():
+        acp,_=client(tmp_path,monkeypatch)
+        try:
+            result,usage,_=await acp.generate(generate_request(mode='permission'))
+            assert result['permission']['outcome']['optionId']=='reject' and usage['permissions_denied']==1
+            result,usage,_=await acp.generate(generate_request(mode='fetch',url='https://source.example.org/news'))
+            assert result['permission']['outcome']['optionId']=='once'
+            assert result['_acp_sources'][0]['url']=='https://example.org/background'
+            assert '拉面赤猫' in result['_acp_sources'][0]['text']
+        finally:await acp.close()
+    asyncio.run(run())
+
+
+def test_effort_mismatch_stops_before_prompt(tmp_path,monkeypatch):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch,True)
+        try:
+            with pytest.raises(anime_ai.AIError,match='AI_ACP_effort_mismatch'):await acp.generate(generate_request())
+            assert 'session/prompt' not in [json.loads(x)['method'] for x in log.read_text().splitlines()]
+        finally:await acp.close()
+    asyncio.run(run())
+
+
+def test_acp_dispatch_has_no_silent_http_fallback(monkeypatch):
+    monkeypatch.setenv('ANIME_AI_BACKEND','acp')
+    def fail(*args):raise anime_ai.AIError('AI_ACP_broker_unavailable')
+    monkeypatch.setattr(anime_acp,'request_json',fail)
+    with httpx.Client(transport=httpx.MockTransport(lambda req:pytest.fail('No fallback HTTP request'))) as http:
+        with pytest.raises(anime_ai.AIError,match='broker_unavailable'):anime_ai.request_json(http,'instructions',{},'session')
+
+
+def test_agent_native_sources_are_verified_and_unknown_web_urls_rejected(monkeypatch):
+    monkeypatch.setenv('ANIME_AI_BACKEND','acp')
+    item={'id':'a'*64,'title':'Ramen Akaneko 新情报','url':'https://source.example.org/news','source':'test','channel':'anime','published_at':1,'excerpt':'新消息','research':{'works':['Ramen Akaneko'],'names':[],'sources':[]}}
+    result={'title_zh':'拉面赤猫新情报','summary':'公开新情报。','background':'','analysis':'',
+            'sources_used':[],'web_sources_used':['https://example.org/background'],
+            'name_choices':[{'original':'Ramen Akaneko','translated':'拉面赤猫','source_id':'https://example.org/background'}],
+            '_acp_sources':[{'source_id':'A1','url':'https://example.org/background','text':'已取得资料：拉面赤猫','title':'作品资料','access':'page_text'}]}
+    monkeypatch.setattr(anime,'request_json',lambda *args:(result,{'transport':'acp'},'deepseek-v4.1-flash'))
+    output,_,_=anime.enrich(None,item,'原文素材','article')
+    assert output['references'][0]['source_id']=='A1'
+    result['web_sources_used']=['https://not-read.example.org/']
+    with pytest.raises(anime_ai.AIError,match='AI_unknown_research_reference'):anime.enrich(None,item,'原文素材','article')
+
+
+def test_private_broker_socket_reuses_process_and_closes_sessions(tmp_path,monkeypatch):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch);path=tmp_path/'b.sock'
+        server=asyncio.create_task(anime_acp.serve(path,acp))
+        try:
+            for _ in range(200):
+                if path.exists() and path.stat().st_mode & 0o777==0o600:break
+                if server.done():await server
+                await asyncio.sleep(.01)
+            assert path.stat().st_mode & 0o777==0o600
+            async def call(payload):
+                reader,writer=await asyncio.open_unix_connection(str(path))
+                writer.write(json.dumps(payload).encode()+b'\n');await writer.drain()
+                reply=json.loads(await reader.readline())
+                writer.close();await writer.wait_closed();return reply
+            health=await call({'op':'health'})
+            first=await call(generate_request(value='one'))
+            second=await call(generate_request(value='two'))
+            assert first['ok'] and second['ok']
+            assert first['usage']['session_id']!=second['usage']['session_id']
+            assert (await call({'op':'health'}))['pid']==health['pid']
+        finally:
+            server.cancel()
+            try:await server
+            except asyncio.CancelledError:pass
+    asyncio.run(run())
+
+
+def test_broker_client_disconnect_cancels_model_work(tmp_path,monkeypatch):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch);path=tmp_path/'b.sock'
+        server=asyncio.create_task(anime_acp.serve(path,acp))
+        try:
+            for _ in range(200):
+                if path.exists() and path.stat().st_mode & 0o777==0o600:break
+                await asyncio.sleep(.01)
+            reader,writer=await asyncio.open_unix_connection(str(path))
+            writer.write(json.dumps(generate_request(mode='timeout')).encode()+b'\n');await writer.drain()
+            for _ in range(200):
+                if log.exists() and any(json.loads(x)['method']=='session/prompt' for x in log.read_text().splitlines()):break
+                await asyncio.sleep(.01)
+            writer.close();await writer.wait_closed()
+            methods=[]
+            for _ in range(200):
+                methods=[json.loads(x)['method'] for x in log.read_text().splitlines()]
+                if 'session/delete' in methods:break
+                await asyncio.sleep(.01)
+            assert 'session/cancel' in methods and 'session/delete' in methods
+        finally:
+            server.cancel()
+            try:await server
+            except asyncio.CancelledError:pass
+    asyncio.run(run())
+
+
+def test_permission_cancellation_resumes_same_session_once_with_existing_evidence(tmp_path,monkeypatch):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch)
+        try:
+            result,usage,_=await acp.generate(generate_request(mode='deny_then_complete'))
+            assert result['value']=='recovered' and usage['permissions_denied']==1
+            prompts=[json.loads(x) for x in log.read_text().splitlines() if json.loads(x)['method']=='session/prompt']
+            assert len(prompts)==2 and prompts[0]['sessionId']==prompts[1]['sessionId']
+        finally:await acp.close()
+    asyncio.run(run())
+
+
+def test_reader_cleanup_preserves_paragraphs_without_duplicate_translated_aliases():
+    text='《乌龙派出所》（乌龙派出所）公布新作。'+r'\n\n'+'《其他作品》（作者说明）'
+    assert anime.clean_reader_text(text)=='《乌龙派出所》公布新作。\n\n《其他作品》（作者说明）'

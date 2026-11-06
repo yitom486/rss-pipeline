@@ -309,3 +309,14 @@
 - 增加Slack原生text/blocks格式、HTTP200+ok确认、告警/恢复去重与失败重试，保留原通用Webhook。避免把旧通用Bearer令牌发送给Slack，不发送从未通知过的历史告警恢复，URL/响应内容不入日志。
 - 提供交互隐藏输入configure-slack及显式notify-test命令；修改私有env采用原子写入0600，模型/ingest密钥保留，未使用真实Slack凭据测试。文档说明频道绑定发生在创建Webhook时，不由消息字段覆盖。
 - uv run pytest -q：198 passed，包含Slack消息格式、错误响应不误报成功、失败重试、恢复通知、无效工作区拒绝、私有配置保持凭据与不泄密等回归。主流程接收/状态/图片/15天保留原测试继续通过。
+
+
+## 常驻 OpenCode 2 ACP 替换（2026-11-06）
+
+- 用户明确授权将编辑整理替换为ACP。实现私有常驻协议管理服务，opencode2 v2.0.32、Go Flash/high，独立原生目录和凭据，session/new + set_config_option + prompt + delete，复用进程、隔离任务会话；模型/Go密钥、ingest令牌、图片、15天保留及RSS入口不变，无HTTP自动回退。
+- 完成原生握手、模型/high核验、最小JSON推理与实际公开页webfetch；原生成功调用usage记录transport=acp及真实session_id。权限限制终端/文件/子代理，记录实际完成的网页来源，拒绝模型伪造出处。
+- 发现并修复客户端断连后未关闭Unix连接的退出竞态；补齐断连取消/会话删除测试。OpenCode工具拒绝导致cancelled时，允许一次同会话仅据已有资料恢复；输出未完成则保留待重试。
+- 首次测试出现429和incomplete/cancelled，均未发布。后续真实《乌龙派出所》浮世绘稿在一致性副本processed=1/failed=0，核对线上原稿仍相同后写回，原URL/GUID/发布时间保留，内部usage确认ACP/high/2.0.32。清理重复译名及JSON双重转义段落，避免正文出现反斜杠换行。
+- 公网anime.xml HTTP200，目标稿存在、摘要/背景与解读/8张图片完整，无模型身份标签；ops200/aiBackend=acp/retentionDays15，待处理由4变3。剩余3条旧失败任务依旧自动退避重试，未声称全部发布完成。
+- uv run pytest -q：211 passed。协议测试只运行假子进程和临时Unix socket，不调用真实模型或数据库；需主机执行权限，默认沙箱线程退出行为曾导致测试卡住，改在主机权限验证。已清理旧测试进程，不影响生产OpenCode。
+- ACP服务已启用且常驻，处理timer恢复，接收及RSS持续服务。切换前完成一致性备份；原生会话完成/失败后删除，运行目录随服务生命周期管理。交接文档ANIME_ACP.md。

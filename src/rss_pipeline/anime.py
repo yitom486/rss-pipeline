@@ -364,6 +364,11 @@ def prune(db, now, retention):
     return count
 
 
+def clean_reader_text(value):
+    value=value.replace('\\r\\n\\r\\n','\n\n').replace('\\n\\n','\n\n')
+    return re.sub(r'《([^《》\n]+)》[（(]\s*\1\s*[）)]',r'《\1》',value)
+
+
 def enrich(client, item, material, scope):
     payload = {k: item[k] for k in ('title', 'url', 'source', 'channel', 'published_at', 'excerpt')}
     payload.update(material=material, input_scope=scope)
@@ -376,6 +381,22 @@ def enrich(client, item, material, scope):
         upstream=json.loads(item['upstream_data'])
         payload['upstream_hints']={'titleHintZh':upstream.get('titleHintZh'),'tags':upstream.get('tags',[])}
     result, usage, model = request_json(client, PROMPT, payload, 'ses_anime_' + item['id'][:24], 18000)
+    if os.environ.get('ANIME_AI_BACKEND')=='acp':
+        # Only broker-observed completed webfetch results can extend the evidence set.
+        extra=result.pop('_acp_sources',[])
+        research={**research,'sources':[*research.get('sources',[]),*extra]}
+        item['research']=research
+        by_url={entry['url']:entry['source_id'] for entry in extra}
+        used=result.get('sources_used',[])
+        web_used=result.get('web_sources_used',[])
+        if not isinstance(web_used,list) or any(u not in by_url for u in web_used):
+            raise AIError('AI_unknown_research_reference')
+        if isinstance(used,list):result['sources_used']=[by_url.get(value,value) if isinstance(value,str) else value for value in used]+[by_url[u] for u in web_used]
+        choices=result.get('name_choices',[])
+        if isinstance(choices,list):
+            for choice in choices:
+                if isinstance(choice,dict) and isinstance(choice.get('source_id'),str):
+                    choice['source_id']=by_url.get(choice['source_id'],choice['source_id'])
     if any(
             not isinstance(result.get(k), str) or (k in ('title_zh','summary') and not result[k].strip()) or len(result[k]) > 6000
             for k in FIELDS
@@ -426,6 +447,7 @@ def enrich(client, item, material, scope):
     result['references'] = [{k:available[s].get(k) for k in ('source_id','title','url','access','authority')}
                             for s in dict.fromkeys(used)]
     result['name_choices'] = list(names.values())
+    for key in FIELDS:result[key]=clean_reader_text(result[key])
     return result, usage, model
 
 
@@ -516,6 +538,9 @@ def process(db, client, limit, now, channel='all', article_id=None):
             if item['research'].get('status')=='rate_limited':
                 raise AIError(item['research']['error'],item['research'].get('retry_after'))
             result, usage, model = enrich(client, item, material[:30000], scope)
+            if os.environ.get('ANIME_AI_BACKEND')=='acp' and item.get('research'):
+                db.execute('UPDATE anime_article_research SET bundle=? WHERE article_id=?',
+                           (json.dumps(item['research'],ensure_ascii=False),item['id']))
             db.execute('''UPDATE anime_articles SET result=?,model=?,usage=?,processed_at=?,
                           material=?,input_scope=?,attempts=attempts+1,last_error=NULL WHERE id=?''',
                        (json.dumps(result, ensure_ascii=False), model, json.dumps(usage), now, material, scope, item['id']))
@@ -937,6 +962,7 @@ def main():
                     'SELECT channel,count(*) AS total,sum(result IS NOT NULL) AS processed FROM anime_articles GROUP BY channel')],
                     'intake_mode': os.environ.get('ANIME_INTAKE_MODE','local'),
                     'retention_days':retention,
+                    'ai_backend':os.environ.get('ANIME_AI_BACKEND','http'),
                     'provider_deferred_until': cooldown_until(db,now),
                     'website_requests': [dict(r) for r in db.execute('SELECT host,blocked_until,last_status,failures FROM anime_host_requests')],
                     'pending': [dict(r) for r in db.execute('''SELECT a.channel,count(*) AS total,min(a.published_at) AS oldest,max(a.published_at) AS newest

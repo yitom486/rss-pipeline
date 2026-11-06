@@ -44,6 +44,9 @@ def record_backoff(db, error, now):
 
 
 def request_json(client, instructions, payload, session, max_output_tokens=4500):
+    if os.environ.get('ANIME_AI_BACKEND','http')=='acp':
+        from .anime_acp import request_json as acp_request
+        return acp_request(instructions,payload,session,max_output_tokens)
     key = os.environ.get('OPENCODE_API_KEY', '')
     if not key:
         raise AIError('missing_OPENCODE_API_KEY')

@@ -114,7 +114,7 @@ def metrics(db,now):
     monitor=db.execute('SELECT * FROM anime_ops_monitor WHERE id=1').fetchone()
     alerts=[dict(r) for r in db.execute('SELECT key,severity,first_seen,last_seen,detail FROM anime_ops_alerts WHERE resolved_at IS NULL')]
     for alert in alerts:alert['detail']=json.loads(alert['detail'])
-    return {'checkedAt':now,'intakeMode':mode,
+    return {'checkedAt':now,'intakeMode':mode,'aiBackend':os.environ.get('ANIME_AI_BACKEND','http'),
         'queue':{'pending':queue['total'],'retrying':queue['errors'] or 0,
                  'oldestReceivedAt':queue['oldest'],'oldestAgeSeconds':max(0,now-queue['oldest']) if queue['oldest'] is not None else 0},
         'worker':dict(worker) if worker else None,

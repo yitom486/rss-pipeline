@@ -1,7 +1,8 @@
 [Unit]
 Description=Process fresh anime news and event summaries
 Wants=network-online.target
-After=network-online.target
+After=network-online.target anime-rss-acp.service
+Requires=anime-rss-acp.service
 
 [Service]
 Type=oneshot

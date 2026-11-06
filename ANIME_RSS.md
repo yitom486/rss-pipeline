@@ -2,7 +2,7 @@
 
 当前采用上游推送原稿 → 本机现有模型整理发布 → 网站订阅RSS。接入地址、认证、JSON契约和重试约定见[上游接口说明](ANIME_UPSTREAM_API.md)。本机采集定时器已停用，以下来源抓取能力保留供维护参考；不再作为当前定时入稿方式。
 
-采用 OpenCode **v2** 官方 Go 网关，当前模型 `deepseek-v4.1-flash`，思考等级 `high`。旧的`deepseek-v4-flash`标识实测不可用，使用Go当前列出的Flash版本，最小调用确认billing_source=go。本机CLI为v2.0.32；运行时不启动具有文件和终端权限的编码agent。
+内容整理现已切换为常驻 **OpenCode 2 ACP**（本机v2.0.32），继续使用Go的`deepseek-v4.1-flash`与high。接收、数据库及RSS发布由本程序负责；ACP在独立目录运行专用资讯编辑agent，允许受限公开网页核查，禁止本机文件、终端与子代理。部署与验收见[ACP说明](ANIME_ACP.md)。
 
 ## 订阅
 

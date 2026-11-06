@@ -137,3 +137,5 @@ status = httpx.get(
 响应提供counts、items及每条state：awaiting_review待审核，queued待生成，retry_pending等待重试，published已发布，skipped已跳过，held待补充判断，expired_or_superseded已过期或被替代。跳过/待判断会附reason，重试附安全错误码lastError。settled=true表示没有自动待处理项，**不是全部已发布**；allPublished才表示回执内每条都处于已发布状态。查询不会触发模型任务。缺少批次ID返回422，找不到或超过15天窗口返回404。
 
 `GET https://tomy.wutsuu0577.sbs/feeds/ops`提供受认证保护的队列、worker、备份和告警状态，retentionDays当前15；未认证访问返回401。两类查询均不缓存、不返回密钥，不能把推送令牌交给公开网站前端。
+
+整理后端已切换常驻OpenCode 2 ACP；这不改变上游JSON契约、原推送令牌、三个RSS地址或15天保留规则。认证ops接口的aiBackend现为acp，依然以批次逐条状态判断发布结果。
