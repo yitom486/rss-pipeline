@@ -14,7 +14,7 @@ import tempfile
 import time
 
 import httpx
-from . import anime_alerts
+from . import anime_alerts,anime_site
 
 DEFAULT_BACKUPS=Path('/root/.config/anime-rss/backups/daily')
 
@@ -95,7 +95,7 @@ def batch_status(db,batch_id,now,retention):
             state='awaiting_review'
         else:state='queued'
         totals[state]=totals.get(state,0)+1
-        rows.append({**ref,'state':state,'processedAt':processed,'reason':reason,'lastError':error})
+        rows.append({**ref,'state':state,'processedAt':processed,'reason':reason,'lastError':error,'siteDelivery':anime_site.article_status(db,ref['articleId'])})
     pending=sum(totals.get(k,0) for k in ('retry_pending','awaiting_review','queued'))
     return {'batchId':batch_id,'receivedAt':batch['received_at'],'counts':totals,
             'settled':pending==0,'allPublished':all(r['state']=='published' for r in rows),'items':rows}
@@ -114,7 +114,7 @@ def metrics(db,now):
     monitor=db.execute('SELECT * FROM anime_ops_monitor WHERE id=1').fetchone()
     alerts=[dict(r) for r in db.execute('SELECT key,severity,first_seen,last_seen,detail FROM anime_ops_alerts WHERE resolved_at IS NULL')]
     for alert in alerts:alert['detail']=json.loads(alert['detail'])
-    return {'checkedAt':now,'intakeMode':mode,'aiBackend':os.environ.get('ANIME_AI_BACKEND','http'),
+    return {'websiteDelivery':anime_site.status(db,now),'checkedAt':now,'intakeMode':mode,'aiBackend':os.environ.get('ANIME_AI_BACKEND','http'),
         'queue':{'pending':queue['total'],'retrying':queue['errors'] or 0,
                  'oldestReceivedAt':queue['oldest'],'oldestAgeSeconds':max(0,now-queue['oldest']) if queue['oldest'] is not None else 0},
         'worker':dict(worker) if worker else None,
@@ -141,6 +141,10 @@ def evaluate(snapshot,now,observed_since):
     backup=snapshot['backup']
     if (backup and now-backup['verified_at']>93600) or (not backup and now-observed_since>3600):
         problems['backup_stale']=('critical',{'lastVerifiedAt':backup['verified_at'] if backup else None})
+    website=snapshot.get('websiteDelivery',{})
+    if website.get('configured') and (not website.get('authenticationConfigured') or website.get('retrying',0)>=3
+            or (website.get('pending') and now-(website.get('oldestQueuedAt') or now)>=3600)):
+        problems['website_delivery']=('warning',{'pending':website.get('pending',0),'retrying':website.get('retrying',0),'authenticationConfigured':website.get('authenticationConfigured',False)})
     run=snapshot['backupRun']
     if run and run['status']=='failed':problems['backup_failed']=('critical',{'finishedAt':run['finished_at']})
     return problems

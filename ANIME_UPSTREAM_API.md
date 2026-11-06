@@ -139,3 +139,6 @@ status = httpx.get(
 `GET https://tomy.wutsuu0577.sbs/feeds/ops`提供受认证保护的队列、worker、备份和告警状态，retentionDays当前15；未认证访问返回401。两类查询均不缓存、不返回密钥，不能把推送令牌交给公开网站前端。
 
 整理后端已切换常驻OpenCode 2 ACP；这不改变上游JSON契约、原推送令牌、三个RSS地址或15天保留规则。认证ops接口的aiBackend现为acp，依然以批次逐条状态判断发布结果。
+# 成品主动推送补充
+
+采集端继续照现有原稿接口提交，无需调整模型或采集职责。接收机已加入整理完成后的[网站成品推送接口契约](ANIME_SITE_PUSH.md)；网站需提供 HTTPS 接口和独立 token。RSS 入口继续保留，批次 siteDelivery 与资讯发布状态分开记录。

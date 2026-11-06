@@ -1,0 +1,220 @@
+"""Durable finished-article delivery to a website; independent of model inference."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from datetime import datetime,timezone
+import getpass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from urllib.parse import urlsplit
+from email.utils import parsedate_to_datetime
+
+import httpx
+
+
+def schema(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS anime_site_outbox (
+        event_id TEXT PRIMARY KEY, article_id TEXT NOT NULL, version INTEGER NOT NULL,
+        content_hash TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0,
+        delivered_at INTEGER, last_error TEXT)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS anime_site_delivery_state (
+        destination_key TEXT PRIMARY KEY,blocked_until INTEGER NOT NULL,last_error TEXT)''')
+    db.execute('CREATE INDEX IF NOT EXISTS anime_site_due ON anime_site_outbox(delivered_at,next_retry,lease_until)')
+
+
+def iso(stamp):
+    return datetime.fromtimestamp(stamp,timezone.utc).isoformat().replace('+00:00','Z')
+
+
+def md_text(value):
+    return re.sub(r'([\\`*_[\]<>#])',r'\\\1',value)
+
+
+def md_url(value):
+    return value.replace('<','%3C').replace('>','%3E')
+
+
+def article_payload(row):
+    from . import anime,anime_media
+    row=dict(row);result=json.loads(row['result']);pictures=anime_media.images(row)
+    source=(json.loads(row.get('event_data') or 'null') or {}).get('source_page') or row['url']
+    parts=['## 资讯摘要']
+    def image(item):return '!['+md_text(item.get('alt') or '原报道配图')+'](<'+md_url(item['url'])+'>)'
+    if pictures:parts.append(image(pictures[0]))
+    parts.append(md_text(result['summary']))
+    parts.extend(image(x) for x in pictures[1:])
+    if result.get('background') or result.get('analysis'):
+        parts.append('## 背景与解读')
+        parts.extend(md_text(result[k]) for k in ('background','analysis') if result.get(k))
+    if row.get('input_scope')=='feed_excerpt':parts.append('资料范围：原始报道仅取得摘要，未读取原报道全文。')
+    elif row.get('input_scope')=='event_listing':parts.append('第三方活动聚合线索，具体安排以主办方公告为准。')
+    parts.append('来源：['+md_text(row['source'])+'](<'+md_url(source)+'>)')
+    refs=result.get('references',[])
+    if refs:
+        parts.append('### 参考资料')
+        parts.extend('- ['+md_text(ref.get('title') or '参考资料')+'](<'+md_url(ref['url'])+'>)' for ref in refs if isinstance(ref,dict) and isinstance(ref.get('url'),str) and urlsplit(ref['url']).scheme in ('http','https'))
+    return {'id':'urn:sha256:'+row['id'],'channel':row['channel'],
+        'title':row['title'] if row.get('language')=='zh' else result['title_zh'],
+        'sourceUrl':source,'sourceName':row['source'],'publishedAt':iso(row['published_at']),
+        'processedAt':iso(row['processed_at']),'coverUrl':pictures[0]['url'] if pictures else None,
+        'markdown':'\n\n'.join(parts),'html':anime.body_html(row),
+        'images':[{'url':p['url'],'alt':p.get('alt',''),'role':'cover' if i==0 else 'inline'} for i,p in enumerate(pictures)],
+        'references':refs}
+
+
+def enqueue(db,row,now,retention):
+    if row['result'] is None:return None
+    expires=min(row['published_at'],row['first_seen'])+retention*86400
+    if expires<now:return None
+    article=article_payload(row)
+    article['expiresAt']=iso(expires)
+    digest=hashlib.sha256(json.dumps(article,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
+    previous=db.execute('SELECT event_id,content_hash FROM anime_site_outbox WHERE article_id=? ORDER BY version DESC LIMIT 1',(row['id'],)).fetchone()
+    if previous and previous['content_hash']==digest:return previous['event_id']
+    maximum=db.execute('SELECT max(version) FROM anime_site_outbox').fetchone()[0] or 0
+    version=max(now*1000000,maximum+1)
+    identity='evt_'+hashlib.sha256((row['id']+':'+str(version)+':'+digest).encode()).hexdigest()
+    article['updatedAt']=iso(now)
+    payload={'eventId':identity,'event':'article.updated' if previous else 'article.published',
+             'version':version,'emittedAt':iso(now),'article':article}
+    db.execute('INSERT INTO anime_site_outbox(event_id,article_id,version,content_hash,payload,created_at,expires_at) VALUES (?,?,?,?,?,?,?)',
+               (identity,row['id'],version,digest,json.dumps(payload,ensure_ascii=False,separators=(',',':')),now,expires))
+    return identity
+
+
+def status(db,now):
+    row=db.execute('''SELECT count(*) total,sum(last_error IS NOT NULL) failures,min(created_at) oldest
+        FROM anime_site_outbox WHERE delivered_at IS NULL AND expires_at>=?''',(now,)).fetchone()
+    last=db.execute('SELECT max(delivered_at) FROM anime_site_outbox').fetchone()[0]
+    return {'configured':bool(os.environ.get('ANIME_SITE_WEBHOOK_URL')),
+        'authenticationConfigured':bool(os.environ.get('ANIME_SITE_WEBHOOK_TOKEN')),
+        'pending':row['total'],'retrying':row['failures'] or 0,'oldestQueuedAt':row['oldest'],
+        'lastDeliveredAt':last}
+
+
+def article_status(db,article_id):
+    row=db.execute('SELECT event_id,version,delivered_at,last_error,next_retry FROM anime_site_outbox WHERE article_id=? ORDER BY version DESC LIMIT 1',(article_id,)).fetchone()
+    if not row:return {'state':'not_queued'}
+    state='delivered' if row['delivered_at'] is not None else ('awaiting_configuration' if not os.environ.get('ANIME_SITE_WEBHOOK_URL') else 'retry_pending' if row['last_error'] else 'queued')
+    return {'state':state,'eventId':row['event_id'],'version':row['version'],'deliveredAt':row['delivered_at'],'lastError':row['last_error'],'nextRetryAt':row['next_retry']}
+
+
+def deliver_due(db,client,now,limit=10):
+    target=os.environ.get('ANIME_SITE_WEBHOOK_URL','');token=os.environ.get('ANIME_SITE_WEBHOOK_TOKEN','')
+    report={'delivered':0,'failed':0}
+    if not target:return {**report,'state':'awaiting_configuration'}
+    if not token:return {**report,'state':'missing_authentication'}
+    destination=hashlib.sha256(target.encode()).hexdigest()
+    cooldown=db.execute('SELECT * FROM anime_site_delivery_state WHERE destination_key=?',(destination,)).fetchone()
+    if cooldown and cooldown['blocked_until']>now:return {**report,'state':'destination_cooldown','until':cooldown['blocked_until']}
+    try:
+        from .material import _public_url
+        if urlsplit(target).scheme!='https':raise ValueError('HTTPS required')
+        _public_url(target)
+    except (ValueError,OSError):return {**report,'state':'invalid_destination'}
+    rows=db.execute('''SELECT * FROM anime_site_outbox WHERE delivered_at IS NULL
+        AND next_retry<=? AND lease_until<=? AND expires_at>=? ORDER BY version LIMIT ?''',(now,now,now,limit)).fetchall()
+    for row in rows:
+        claimed=db.execute('''UPDATE anime_site_outbox SET lease_until=? WHERE event_id=?
+            AND delivered_at IS NULL AND lease_until<=? AND next_retry<=?''',(now+120,row['event_id'],now,now)).rowcount
+        db.commit()
+        if not claimed:continue
+        raw=row['payload'].encode()
+        headers={'Authorization':'Bearer '+token,'Content-Type':'application/json; charset=utf-8',
+                 'Idempotency-Key':row['event_id'],'X-Anime-Timestamp':str(now)}
+        secret=os.environ.get('ANIME_SITE_SIGNING_SECRET','')
+        if secret:headers['X-Anime-Signature']='sha256='+hmac.new(secret.encode(),str(now).encode()+b'.'+raw,hashlib.sha256).hexdigest()
+        error=None;retry_after=0
+        try:
+            with client.stream('POST',target,content=raw,headers=headers,timeout=10,follow_redirects=False) as response:
+                if not 200<=response.status_code<300:
+                    error='site_HTTP_'+str(response.status_code)
+                    value=response.headers.get('Retry-After','')
+                    try:retry_after=int(value) if value.isdigit() else max(0,int(parsedate_to_datetime(value).timestamp()-now))
+                    except (ValueError,TypeError,OverflowError):pass
+                else:
+                    data=bytearray()
+                    for chunk in response.iter_bytes():
+                        data.extend(chunk)
+                        if len(data)>65536:raise ValueError('ack too large')
+                    ack=json.loads(data)
+                    if (not isinstance(ack,dict) or ack.get('ok') is not True or ack.get('eventId')!=row['event_id']
+                            or ack.get('articleId')!='urn:sha256:'+row['article_id'] or ack.get('version')!=row['version']):
+                        raise ValueError('invalid acknowledgement')
+        except httpx.HTTPError:error='site_transport_error'
+        except (ValueError,TypeError):error='site_invalid_ack'
+        if error:
+            delay=max(min(21600,60*2**min(row['attempts'],9)),min(86400,retry_after))
+            db.execute('UPDATE anime_site_outbox SET attempts=attempts+1,next_retry=?,lease_until=0,last_error=? WHERE event_id=?',
+                       (now+delay,error,row['event_id']))
+            db.execute('INSERT OR REPLACE INTO anime_site_delivery_state VALUES (?,?,?)',(destination,now+delay,error))
+            report['failed']+=1
+            print(json.dumps({'stage':'website_delivery','eventId':row['event_id'],'error':error}))
+        else:
+            db.execute('UPDATE anime_site_outbox SET attempts=attempts+1,delivered_at=?,lease_until=0,last_error=NULL WHERE event_id=?',(now,row['event_id']))
+            db.execute('DELETE FROM anime_site_delivery_state WHERE destination_key=?',(destination,))
+            report['delivered']+=1
+        db.commit()
+        if error:break  # A broken destination must not receive a whole failing batch.
+    return report
+
+
+def configure(path,target,token):
+    from .anime_ingest import public_url
+    public_url(target)
+    if urlsplit(target).scheme!='https' or not token.strip() or any(x in token for x in ('\n','\r')):raise ValueError('invalid_site_configuration')
+    settings={'ANIME_SITE_WEBHOOK_URL':target,'ANIME_SITE_WEBHOOK_TOKEN':token.strip()}
+    existing=path.read_text().splitlines() if path.exists() else []
+    lines=[line for line in existing if line.split('=',1)[0].strip() not in settings]
+    lines.extend(k+'='+v for k,v in settings.items())
+    path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    fd,temp=tempfile.mkstemp(prefix='.site-config-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'w') as out:out.write('\n'.join(lines)+'\n')
+        os.replace(temp,path);path.chmod(0o600)
+    finally:Path(temp).unlink(missing_ok=True)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command',choices=['enqueue','deliver','status','configure'])
+    parser.add_argument('--db',type=Path,default=Path('/root/rss-pipeline/anime.db'))
+    parser.add_argument('--env-file',type=Path,default=Path('/root/.config/anime-rss/env'))
+    parser.add_argument('--limit',type=int,default=20)
+    parser.add_argument('--retry-now',action='store_true')
+    args=parser.parse_args()
+    from .anime import connect,load_env
+    load_env(args.env_file)
+    if args.command=='configure':
+        try:configure(args.env_file,input('Website HTTPS endpoint: ').strip(),getpass.getpass('Website Bearer token（隐藏输入）: '))
+        except (ValueError,EOFError):raise SystemExit('invalid_site_configuration') from None
+        print(json.dumps({'configured':True,'secretPrinted':False}));return
+    if not 1<=args.limit<=200:parser.error('--limit must be 1-200')
+    with closing(connect(args.db)) as db:
+        now=int(time.time())
+        if args.command=='status':print(json.dumps(status(db,now)));return
+        if args.command=='enqueue':
+            retention=int(os.environ.get('ANIME_RETENTION_DAYS','15'))
+            before=db.execute('SELECT count(*) FROM anime_site_outbox').fetchone()[0]
+            for row in db.execute("SELECT * FROM anime_articles WHERE intake_mode='push' AND result IS NOT NULL ORDER BY published_at DESC LIMIT ?",(args.limit,)).fetchall():enqueue(db,row,now,retention)
+            db.commit()
+            print(json.dumps({'enqueued':db.execute('SELECT count(*) FROM anime_site_outbox').fetchone()[0]-before}));return
+        if args.retry_now:
+            db.execute('UPDATE anime_site_outbox SET next_retry=0 WHERE delivered_at IS NULL')
+            target=os.environ.get('ANIME_SITE_WEBHOOK_URL','')
+            db.execute('DELETE FROM anime_site_delivery_state WHERE destination_key=?',(hashlib.sha256(target.encode()).hexdigest(),));db.commit()
+        db.execute('DELETE FROM anime_site_outbox WHERE expires_at<?',(now,));db.commit()
+        with httpx.Client() as client:print(json.dumps(deliver_due(db,client,now,args.limit)))
+
+
+if __name__=='__main__':main()

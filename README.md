@@ -1,5 +1,7 @@
 # 个人资讯助手
 
+动漫成品现支持[处理完成后主动推送网站](ANIME_SITE_PUSH.md)，带持久队列、幂等版本、失败重试和15天保留；网站接收端待配置，RSS订阅继续保留。
+
 独立的[动漫与国内展会 RSS 服务](ANIME_RSS.md)已采用[上游批量推送原稿](ANIME_UPSTREAM_API.md)：另一台服务器负责采集，本机使用常驻OpenCode 2 ACP，沿用Go Flash与high思考，完成选稿、译名核查、翻译摘要及“背景与解读”，通过原域名发布RSS供网站订阅。本机新闻采集已停用，历史内容保留15天；推送的正文与图片保存入库，每篇最多50张原图引用，支持图文正文与Media RSS。公开内容不显示模型信息。
 
 Python + uv + HTTPX + SQLite + Codex App Server，Telegram 只使用原生富文本。

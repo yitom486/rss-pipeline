@@ -1,0 +1,10 @@
+[Unit]
+Description=Retry finished article deliveries every thirty seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+Unit=anime-rss-site.service
+
+[Install]
+WantedBy=timers.target

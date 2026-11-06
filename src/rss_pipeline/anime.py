@@ -31,7 +31,7 @@ from . import anime_sources
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
-from . import anime_web, anime_media, anime_ingest, anime_ops
+from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site
 from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -252,6 +252,7 @@ def connect(path):
         id TEXT PRIMARY KEY, url TEXT NOT NULL, channel TEXT NOT NULL,
         published_at INTEGER NOT NULL, first_seen INTEGER NOT NULL,
         snapshot TEXT NOT NULL, archived_at INTEGER NOT NULL)''')
+    anime_site.schema(db)
     anime_ops.schema(db)
     anime_ingest.schema(db)
     if 'upstream_received_at' not in columns:
@@ -360,6 +361,7 @@ def prune(db, now, retention):
     db.execute('DELETE FROM anime_page_cache WHERE expires_at<?', (now,))
     db.execute('DELETE FROM anime_ingest_batches WHERE received_at<?',(cutoff,))
     db.execute('DELETE FROM anime_ops_alerts WHERE coalesce(resolved_at,last_seen)<?',(cutoff,))
+    db.execute('DELETE FROM anime_site_outbox WHERE created_at<? OR expires_at<?',(cutoff,now))
     db.commit()
     return count
 
@@ -544,6 +546,8 @@ def process(db, client, limit, now, channel='all', article_id=None):
             db.execute('''UPDATE anime_articles SET result=?,model=?,usage=?,processed_at=?,
                           material=?,input_scope=?,attempts=attempts+1,last_error=NULL WHERE id=?''',
                        (json.dumps(result, ensure_ascii=False), model, json.dumps(usage), now, material, scope, item['id']))
+            ready=db.execute('SELECT * FROM anime_articles WHERE id=?',(item['id'],)).fetchone()
+            anime_site.enqueue(db,ready,int(time.time()),int(os.environ.get('ANIME_RETENTION_DAYS','15')))
             counts['processed'] += 1
         except AIError as exc:
             blocked=record_backoff(db,exc,int(time.time()))
@@ -553,6 +557,11 @@ def process(db, client, limit, now, channel='all', article_id=None):
             counts['failed'] += 1
             print(json.dumps({'article': item['id'][:12], 'stage':'inference', 'error': str(exc)}))
         db.commit()
+        if os.environ.get('ANIME_SITE_WEBHOOK_URL'):
+            try:anime_site.deliver_due(db,client,int(time.time()),1)
+            except (sqlite3.Error,OSError,ValueError):
+                db.rollback()
+                print(json.dumps({'stage':'website_delivery','error':'site_dispatch_deferred'}))
         if cooldown_until(db,int(time.time())):
             counts['deferred_until']=cooldown_until(db,int(time.time()))
             break
@@ -650,7 +659,7 @@ def xml_text(value):
                    or 0xE000 <= ord(c) <= 0xFFFD or 0x10000 <= ord(c) <= 0x10FFFF)
 
 
-def render_feed(rows, channel, base, retention=30):
+def render_feed(rows, channel, base, retention=15):
     root = ET.Element('rss', version='2.0')
     feed = ET.SubElement(root, 'channel')
     names = {'anime': '日本动漫资讯', 'events': '国内漫展资讯', 'all': '动漫与漫展资讯'}

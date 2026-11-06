@@ -320,3 +320,11 @@
 - 公网anime.xml HTTP200，目标稿存在、摘要/背景与解读/8张图片完整，无模型身份标签；ops200/aiBackend=acp/retentionDays15，待处理由4变3。剩余3条旧失败任务依旧自动退避重试，未声称全部发布完成。
 - uv run pytest -q：211 passed。协议测试只运行假子进程和临时Unix socket，不调用真实模型或数据库；需主机执行权限，默认沙箱线程退出行为曾导致测试卡住，改在主机权限验证。已清理旧测试进程，不影响生产OpenCode。
 - ACP服务已启用且常驻，处理timer恢复，接收及RSS持续服务。切换前完成一致性备份；原生会话完成/失败后删除，运行目录随服务生命周期管理。交接文档ANIME_ACP.md。
+# 成品网站主动推送（2026-11-06）
+
+- 用户要求处理完成后推送。新增 SQLite 持久 outbox，成品和任务同事务保存；完成后立即尝试发送，独立 systemd timer 每30秒检查重试，沿用原 ACP/模型和 RSS 地址。
+- 成品包含中英文整理标题、摘要、背景与解读、Markdown/HTML、来源、配图（含SVG）、参考资料及15天 expiresAt。快照事件具稳定幂等键和递增版本，网站按 sourceUrl 更新并抵御旧消息覆盖。
+- 严格验证网站 JSON 确认，重定向/错误确认/超时不误报成功；全目的地退避、Retry-After、120秒租约恢复。发送失败不重新生成、不抹掉已整理稿，日志不包含地址令牌或响应正文。
+- 完整离线回归 uv run pytest -q：223 passed；补充现有处理成功测试对自动入队的断言后，处理与成品投递相关30项再次通过。假 HTTP 验证鉴权、可选HMAC、图片、同事务回滚、幂等、429/500/超时/重定向重试、过期清理及并发租约。
+- 部署前完成约50MB一致性备份并恢复验证。已安装并启用 anime-rss-site.timer，执行成功；仅补入现有已完成上游稿，未重新调用模型。运行中继续有新稿完成，状态验收 pending19/retrying0。
+- 本机 RSS 与认证 ops 均 HTTP200。网站 URL/token 尚未提供，configured=false/authenticationConfigured=false，真实发送为0、状态 awaiting_configuration；没有声称网站已接收。网站接入契约见 ANIME_SITE_PUSH.md，仍需网站端实现/提供接口并联调。

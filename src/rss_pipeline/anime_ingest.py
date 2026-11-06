@@ -147,6 +147,9 @@ def accept(db,payload,now,retention):
                     db.execute('DELETE FROM anime_editorial_reviews WHERE article_id=?',(row['id'],))
                     db.execute('DELETE FROM anime_article_research WHERE article_id=?',(row['id'],))
                     db.execute('UPDATE anime_articles SET next_retry=0,last_error=NULL WHERE id=?',(row['id'],))
+            if row['result'] is not None:
+                from .anime_site import enqueue
+                enqueue(db,db.execute('SELECT * FROM anime_articles WHERE id=?',(row['id'],)).fetchone(),now,retention)
         receipt={'batchId':batch_id,'received':len(items),'added':added,'duplicates':len(items)-added,
                  'state':'accepted','replayed':False,'items':ids}
         db.execute('INSERT INTO anime_ingest_batches VALUES (?,?,?,?)',(batch_id,digest,now,json.dumps(receipt,ensure_ascii=False)))

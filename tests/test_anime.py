@@ -70,6 +70,9 @@ def test_success_persistence_and_reader_content(tmp_path, monkeypatch):
         assert anime.process(db, client, 1, now) == {'processed': 1, 'failed': 0}
         assert anime.process(db, client, 1, now) == {'processed': 0, 'failed': 0}
         assert len(calls) == 1
+        queued = db.execute('SELECT payload FROM anime_site_outbox').fetchall()
+        assert len(queued) == 1
+        assert json.loads(queued[0]['payload'])['article']['title'] == '中文标题'
         output = tmp_path / 'public'
         assert anime.publish(db, output, 'https://rss.example.org', now, 30) == 1
         root = ET.parse(output / 'anime.xml')

@@ -1,0 +1,73 @@
+# 成品资讯推送接入
+
+上游仍推原稿到 `/feeds/ingest`，本机沿用现有 ACP 编辑流程。新稿整理成功后，成品与发送任务在同一 SQLite 事务保存，立即尝试 POST 到网站；独立任务每30秒检查失败重试。RSS 地址继续可订阅、补拉。
+
+发送端已实现。网站接收 HTTPS 地址和独立鉴权令牌尚未配置，当前任务等待配置，不代表已在网站展示。
+
+## 网站需要提供的接口
+
+提供公网 HTTPS POST 接口，例如网站自己的 `/api/news/ingest`，接受 JSON。网站为此接口生成独立 Bearer token，不使用模型 API key 或原稿 ingest token。
+
+请求头：`Authorization: Bearer <网站令牌>`、`Idempotency-Key: <eventId>`、`X-Anime-Timestamp: <Unix秒>`。
+
+```json
+{
+  "eventId": "evt_…",
+  "event": "article.published",
+  "version": 1793952000000000,
+  "emittedAt": "2026-11-06T08:00:00Z",
+  "article": {
+    "id": "urn:sha256:…",
+    "channel": "anime",
+    "title": "整理后的中文标题",
+    "sourceUrl": "https://原报道地址",
+    "sourceName": "原报道媒体",
+    "publishedAt": "2026-11-06T07:00:00Z",
+    "processedAt": "2026-11-06T08:00:00Z",
+    "updatedAt": "2026-11-06T08:00:00Z",
+    "expiresAt": "2026-11-21T07:00:00Z",
+    "coverUrl": "https://图片地址",
+    "markdown": "## 资讯摘要\n\n正文\n\n## 背景与解读\n\n正文",
+    "html": "<h2>资讯摘要</h2><p>正文</p>",
+    "images": [{"url": "https://图片地址", "alt": "原报道配图", "role": "cover"}],
+    "references": []
+  }
+}
+```
+
+`channel` 为 `anime` 或 `events`。空封面为 null，图片是原始地址引用，支持 SVG，没有读取图片画面就不编造图注。摘要、背景与解读、来源、资料不足说明及参考链接均在正文中，不展示模型身份。网站按自身展示规则清理 HTML/Markdown；图片地址不代表已经转存到网站对象存储。
+
+网站以规范化 `sourceUrl` 为主键更新资讯，同时记录 eventId 防重复；只接受比当前版本更大的 version，防止旧消息重试覆盖新内容。article.id 对应 RSS GUID，部分展会更新可能产生新 GUID，因此不能只靠 GUID 去重。不要改变原报道 publishedAt 来制造新消息；可以用 updatedAt 做更新提示。
+
+数据库事务提交成功后返回 200/201/202 及下面 JSON，字段必须与请求相符。重复事件或过期版本无需重复写入，但仍返回收到的 eventId/articleId/version，可额外标记 ignored=true。只有实际持久保存才确认，不要仅接收进内存就返回成功。
+
+```json
+{"ok":true,"eventId":"evt_…","articleId":"urn:sha256:…","version":1793952000000000}
+```
+
+网站写库后刷新列表/详情缓存，前端即可看到新稿，不必等待 RSS 轮询。网站可以继续轮询 RSS 作补充，同样按 sourceUrl 去重。网站需自行按 expiresAt 清理或下架；发送端清理数据库不会自动删除网站已保存的副本。
+
+如配置 `ANIME_SITE_SIGNING_SECRET`，还会发送 `X-Anime-Signature: sha256=<hex>`，计算方式为 HMAC-SHA256(secret, timestamp + "." + 原始请求字节)。接收方使用恒定时间比较签名，允许时间偏差约5分钟。Bearer 始终必需。
+
+## 接收机配置
+
+在 `/root/rss-pipeline` 运行以下命令，交互输入网址和隐藏的令牌；写入私有0600环境文件，保留原有模型和上游凭据。不要把密钥放进聊天或 Git。
+
+```bash
+uv run python -m rss_pipeline.anime_site configure
+systemctl restart anime-rss-web.service
+uv run python -m rss_pipeline.anime_site deliver --retry-now
+uv run python -m rss_pipeline.anime_site status
+```
+
+已有长时间运行的 worker 会在下一轮启动时读取新配置。定时发送任务每次启动会重新读取，无需重启 ACP。
+
+历史上游成品可以显式入队，不重新生成内容，也不默认发送全部旧本地采集记录：
+
+```bash
+uv run python -m rss_pipeline.anime_site enqueue --limit 20
+```
+
+失败后重试原始事件快照，间隔从60秒逐步增加，最高6小时，遵守 Retry-After（最长24小时）。一个目的地失败后全局退避，避免批量轰炸。发送租约120秒，进程中断后可恢复；超时可能已被网站保存，因此网站幂等写入不可省略。只接受精确 JSON 确认，不跟随重定向，也不把 HTTP200 登录页当成功。
+
+任务与资讯最多保留15天，过期任务不再发送。`/feeds/ops` 的 websiteDelivery 和批次状态的 siteDelivery 单独表示网站投递情况，RSS 已发布不等于网站已接收。待推送、失败及最后成功时间可查询；目的地配置后持续失败会进入本机现有告警监测。

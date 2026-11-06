@@ -14,7 +14,7 @@ SLACK_HOSTS={'hooks.slack.com','hooks.slack-gov.com'}
 LABELS={'queue_backlog':'资讯处理积压','processing_failures':'处理任务等待重试',
         'worker_stale':'后台处理长时间未活动','worker_failed':'后台处理任务失败',
         'backup_stale':'数据库备份未按时完成','backup_failed':'数据库备份失败',
-        'integration_test':'告警通道联通测试'}
+        'website_delivery':'网站成品推送异常','integration_test':'告警通道联通测试'}
 
 
 def validate_slack_webhook(value):
