@@ -76,7 +76,7 @@ def review(db, client, now, limit=20):
         SELECT a.*,row_number() OVER (PARTITION BY a.source ORDER BY a.published_at DESC) AS source_rank
         FROM anime_articles a
         LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
-        WHERE a.channel='anime' AND a.result IS NULL
+        WHERE a.channel='anime' AND a.result IS NULL AND a.intake_mode!='push'
         AND (?!='push' OR a.intake_mode='push')
         AND (r.article_id IS NULL OR (r.decision='error' AND r.next_retry<=?)
              OR (r.policy_version<? AND r.decision IN ('skip','hold')

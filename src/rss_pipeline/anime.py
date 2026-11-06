@@ -454,11 +454,16 @@ def enrich(client, item, material, scope):
 
 
 def generation_queue(db, limit, now, channel='all'):
+    if os.environ.get('ANIME_INTAKE_MODE')=='push':
+        return db.execute('''SELECT * FROM anime_articles WHERE intake_mode='push'
+            AND result IS NULL AND next_retry<=? AND (?='all' OR channel=?)
+            ORDER BY coalesce(upstream_received_at,first_seen),id LIMIT ?''',
+            (now,channel,channel,limit)).fetchall()
     rows = db.execute('''SELECT a.*,coalesce(r.score,0) AS editorial_score
         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
         WHERE a.result IS NULL AND a.next_retry<=? AND (?='all' OR a.channel=?)
         AND (?!='push' OR a.intake_mode='push')
-        AND (a.channel!='anime' OR (r.decision='publish' AND r.score>=?))
+        AND (a.intake_mode='push' OR a.channel!='anime' OR (r.decision='publish' AND r.score>=?))
         ORDER BY a.published_at DESC,editorial_score DESC,a.id''',
         (now,channel,channel,os.environ.get('ANIME_INTAKE_MODE','local'),anime_editorial.MIN_SCORE)).fetchall()
     fresh=[r for r in rows if r['channel']=='anime' and r['published_at']>=now-86400]
@@ -977,7 +982,7 @@ def main():
                     'pending': [dict(r) for r in db.execute('''SELECT a.channel,count(*) AS total,min(a.published_at) AS oldest,max(a.published_at) AS newest
                         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
                         WHERE a.result IS NULL AND (?!='push' OR a.intake_mode='push')
-                        AND (a.channel!='anime' OR (r.decision='publish' AND r.score>=?)) GROUP BY a.channel''', (os.environ.get('ANIME_INTAKE_MODE','local'),anime_editorial.MIN_SCORE))],
+                        AND (a.intake_mode='push' OR a.channel!='anime' OR (r.decision='publish' AND r.score>=?)) GROUP BY a.channel''', (os.environ.get('ANIME_INTAKE_MODE','local'),anime_editorial.MIN_SCORE))],
                     'sources': [dict(r) for r in db.execute('SELECT * FROM anime_source_checks')],
                     'editorial': [dict(r) for r in db.execute('SELECT decision,count(*) AS total FROM anime_editorial_reviews GROUP BY decision')]}, ensure_ascii=False))
                 return
@@ -1002,6 +1007,7 @@ def main():
                     first=process(db,client,min(1,args.limit),int(time.time()),args.process_channel)
                     report.update(first)
                 if (args.command in ('run', 'work', 'review') and args.process_channel in ('all', 'anime')
+                        and os.environ.get('ANIME_INTAKE_MODE')!='push'
                         and (args.command!='work' or report.get('processed',0)+report.get('failed',0)<args.limit)):
                     report['editorial'] = anime_editorial.review(db, client, now, args.review_limit)
                 if args.command in ('run','work'):

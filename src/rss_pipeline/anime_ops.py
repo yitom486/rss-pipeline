@@ -87,11 +87,11 @@ def batch_status(db,batch_id,now,retention):
             processed=old.get('processed_at') if old else None
         elif article['result'] is not None:
             state='published';processed=article['processed_at']
-        elif article['decision'] in ('skip','hold'):
+        elif article['intake_mode']!='push' and article['decision'] in ('skip','hold'):
             state={'skip':'skipped','hold':'held'}[article['decision']];reason=article['reason']
-        elif article['last_error'] or article['decision']=='error':
+        elif article['last_error'] or (article['intake_mode']!='push' and article['decision']=='error'):
             state='retry_pending';error=article['last_error'] or article['review_error']
-        elif article['channel']=='anime' and article['decision'] is None:
+        elif article['intake_mode']!='push' and article['channel']=='anime' and article['decision'] is None:
             state='awaiting_review'
         else:state='queued'
         totals[state]=totals.get(state,0)+1
@@ -104,10 +104,10 @@ def batch_status(db,batch_id,now,retention):
 def metrics(db,now):
     mode=os.environ.get('ANIME_INTAKE_MODE','local')
     queue=db.execute('''SELECT count(*) AS total,min(coalesce(a.upstream_received_at,a.first_seen)) AS oldest,
-        sum(CASE WHEN a.last_error IS NOT NULL OR r.decision='error' THEN 1 ELSE 0 END) AS errors
+        sum(CASE WHEN a.last_error IS NOT NULL OR (a.intake_mode!='push' AND r.decision='error') THEN 1 ELSE 0 END) AS errors
         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON a.id=r.article_id
         WHERE a.result IS NULL AND (?!='push' OR a.intake_mode='push')
-        AND coalesce(r.decision,'') NOT IN ('skip','hold')''',(mode,)).fetchone()
+        AND (a.intake_mode='push' OR coalesce(r.decision,'') NOT IN ('skip','hold'))''',(mode,)).fetchone()
     worker=db.execute("SELECT * FROM anime_ops_runs WHERE name='worker'").fetchone()
     backup_run=db.execute("SELECT * FROM anime_ops_runs WHERE name='backup'").fetchone()
     backup=db.execute('SELECT * FROM anime_ops_backups ORDER BY verified_at DESC LIMIT 1').fetchone()

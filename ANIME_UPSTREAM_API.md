@@ -1,6 +1,6 @@
 # 动漫资讯上游推送接口
 
-此文可直接交给负责采集的另一台服务器。上游提供结构化原稿，本服务沿用现有选稿、译名/背景核查、翻译、摘要与解读流程，发布 RSS；不要求上游生成“资讯摘要 / 背景与解读”，也不要求上游调用这里的模型。
+此文可直接交给负责采集的另一台服务器。上游提供结构化原稿，本服务按上游选题逐条完成译名/背景核查、翻译、摘要与解读，发布 RSS；不要求上游生成“资讯摘要 / 背景与解读”，也不要求上游调用这里的模型。
 
 ## 接收地址与认证
 
@@ -76,7 +76,7 @@ Content-Type: application/json
 }
 ```
 
-items实际会返回每条的对应关系。added统计新增稿件或既有展会公告的新版本；duplicates统计未产生新版本的URL。accepted表示已经持久化入库，**不代表已经审核通过或发布**。仍使用现有综合动漫选稿规则过滤重复、纯导购与不可靠内容，发布受处理队列及模型接口状态影响。
+items实际会返回每条的对应关系。added统计新增稿件或既有展会公告的新版本；duplicates统计未产生新版本的URL。accepted表示已经持久化入库，**不代表已经整理完成或发布**。上游决定选题，本机不再评分、搁置或跳过有效来稿；按接收顺序处理，发布受处理队列及模型接口状态影响。
 
 - 相同batchId和相同内容重试：HTTP200，replayed=true，返回第一次的回执，不重复生成。JSON键顺序与缩进不影响重试识别。
 - 相同batchId换了内容：HTTP409。修正内容应使用新的batchId；网络超时重试须保留原batchId、fetchedAt与原批次内容，不要每次重建时间戳。
@@ -134,7 +134,7 @@ status = httpx.get(
 ).json()
 ```
 
-响应提供counts、items及每条state：awaiting_review待审核，queued待生成，retry_pending等待重试，published已发布，skipped已跳过，held待补充判断，expired_or_superseded已过期或被替代。跳过/待判断会附reason，重试附安全错误码lastError。settled=true表示没有自动待处理项，**不是全部已发布**；allPublished才表示回执内每条都处于已发布状态。查询不会触发模型任务。缺少批次ID返回422，找不到或超过15天窗口返回404。
+响应提供counts、items及每条state：queued待整理，retry_pending等待重试，published已发布，expired_or_superseded已过期或被替代。推送来稿忽略历史选稿记录，不再返回awaiting_review/skipped/held；重试附安全错误码lastError。settled=true表示没有自动待处理项，**不是全部已发布**；allPublished才表示回执内每条都处于已发布状态。查询不会触发模型任务。缺少批次ID返回422，找不到或超过15天窗口返回404。
 
 `GET https://tomy.wutsuu0577.sbs/feeds/ops`提供受认证保护的队列、worker、备份和告警状态，retentionDays当前15；未认证访问返回401。两类查询均不缓存、不返回密钥，不能把推送令牌交给公开网站前端。
 

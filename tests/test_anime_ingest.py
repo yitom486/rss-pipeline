@@ -119,9 +119,30 @@ def test_push_mode_processes_excerpt_without_fetching_original(tmp_path,monkeypa
     monkeypatch.setattr(anime,'enrich',lambda *args:({k:'已整理' for k in anime.FIELDS},{},'same-model'))
     with anime.connect(tmp_path/'push.db') as db,httpx.Client() as client:
         anime_ingest.accept(db,payload,now,30)
-        db.execute("INSERT INTO anime_editorial_reviews(article_id,decision,score,reviewed_at) SELECT id,'publish',70,? FROM anime_articles",(now,));db.commit()
         assert anime.process(db,client,1,now)['processed']==1
         assert db.execute('SELECT input_scope FROM anime_articles').fetchone()[0]=='feed_excerpt'
+
+
+def test_push_processes_all_topics_without_scoring_or_channel_caps(tmp_path,monkeypatch):
+    from rss_pipeline import anime_editorial
+    monkeypatch.setenv('ANIME_INTAKE_MODE','push');now=int(time.time())
+    payload=batch(now);original=payload['items'][0]
+    payload['items']=[]
+    for i in range(6):
+        item=copy.deepcopy(original);item['source']['url']=f'https://example.org/story/{i}'
+        item['channel']='events' if i<3 else 'anime';payload['items'].append(item)
+    with anime.connect(tmp_path/'unfiltered.db') as db:
+        anime_ingest.accept(db,payload,now,15)
+        decisions=['skip','hold','error','publish','skip','hold']
+        for row,decision in zip(db.execute('SELECT id FROM anime_articles ORDER BY id').fetchall(),decisions):
+            db.execute('INSERT INTO anime_editorial_reviews(article_id,decision,score,reviewed_at) VALUES (?,?,0,?)',(row['id'],decision,now))
+        db.commit()
+        queue=anime.generation_queue(db,6,now)
+        assert len(queue)==6 and sum(r['channel']=='events' for r in queue)==3
+        with httpx.Client(transport=httpx.MockTransport(lambda req:pytest.fail('No editorial request allowed'))) as client:
+            assert anime_editorial.review(db,client,now)['reviewed']==0
+        db.execute('UPDATE anime_articles SET next_retry=? WHERE id=?',(now+60,queue[0]['id']));db.commit()
+        assert len(anime.generation_queue(db,6,now))==5
 
 
 def test_push_workflow_holds_local_backlog(tmp_path,monkeypatch):

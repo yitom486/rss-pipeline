@@ -53,7 +53,7 @@ def test_backup_validation_failure_does_not_replace_or_rotate_good_backups(tmp_p
         assert list(folder.iterdir())==[old]
 
 
-def test_batch_status_distinguishes_published_skipped_held_retry_and_queue(tmp_path):
+def test_push_batch_status_ignores_old_editorial_decisions(tmp_path):
     now=int(time.time())
     with anime.connect(tmp_path/'status.db') as db:
         receipt=anime_ingest.accept(db,raw_batch(now),now,15)
@@ -63,7 +63,8 @@ def test_batch_status_distinguishes_published_skipped_held_retry_and_queue(tmp_p
             db.execute('INSERT INTO anime_editorial_reviews(article_id,decision,score,reason,reviewed_at) VALUES (?,?,80,?,?)',(identity,decision,'审核理由',now))
         db.execute("UPDATE anime_articles SET last_error='AI_HTTP_429',next_retry=? WHERE id=?",(now+300,ids[3]));db.commit()
         status=anime_ops.batch_status(db,'ops-batch',now,15)
-        assert status['counts']=={'published':1,'skipped':1,'held':1,'retry_pending':1,'awaiting_review':1}
+        assert status['counts']=={'published':1,'queued':3,'retry_pending':1}
+        assert anime_ops.metrics(db,now)['queue']['pending']==4
         assert not status['settled'] and not status['allPublished']
         assert anime_ops.batch_status(db,'missing',now,15) is None
         assert anime_ops.batch_status(db,'ops-batch',now+16*86400,15) is None
@@ -157,7 +158,7 @@ def test_status_and_ops_endpoints_require_auth_and_do_not_write(tmp_path,monkeyp
     assert get_request('/feeds/ingest/status?batchId=ops-batch',tmp_path,'wrong')[0]==401
     assert get_request('/feeds/ops',tmp_path,'wrong')[0]==401
     status,data=get_request('/feeds/ingest/status?batchId=ops-batch',tmp_path,'test-only')
-    assert status==200 and data['counts']['awaiting_review']==5
+    assert status==200 and data['counts']['queued']==5
     assert get_request('/feeds/ingest/status',tmp_path,'test-only')[0]==422
     assert get_request('/feeds/ingest/status?batchId=missing',tmp_path,'test-only')[0]==404
     status,data=get_request('/feeds/ops',tmp_path,'test-only')
