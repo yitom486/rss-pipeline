@@ -179,3 +179,22 @@ def test_worker_omits_missing_cover_instead_of_sending_null(tmp_path,monkeypatch
         job=db.execute('SELECT * FROM anime_site_outbox').fetchone()
         item=json.loads(anime_site.wire_payload(job))['items'][0]
         assert 'coverUrl' not in item and item['images']==[]
+
+
+def test_site_delivery_archives_after_three_attempts_and_keeps_snapshot(tmp_path,monkeypatch):
+    now=int(time.time());configured(monkeypatch);calls=[]
+    def fail(req):calls.append(req.content);return httpx.Response(500)
+    with anime.connect(tmp_path/'three.db') as db,httpx.Client(transport=httpx.MockTransport(fail)) as client:
+        row=published(db,now);anime_site.enqueue(db,row,now,15);db.commit()
+        for attempt in range(1,4):
+            assert anime_site.deliver_due(db,client,now)['failed']==1
+            job=db.execute('SELECT * FROM anime_site_outbox').fetchone()
+            assert job['attempts']==attempt
+            now=job['next_retry'] or now+1
+        assert job['archived_at'] is not None and job['delivered_at'] is None
+        assert len(calls)==3 and len(set(calls))==1
+        assert anime_site.deliver_due(db,client,now+86400)['delivered']==0 and len(calls)==3
+        state=anime_site.status(db,now)
+        assert state['pending']==state['retrying']==0 and state['archived']==1
+        assert anime_site.article_status(db,row['id'])['state']=='archived_failed'
+        assert db.execute('SELECT count(*) FROM anime_failure_log').fetchone()[0]==3

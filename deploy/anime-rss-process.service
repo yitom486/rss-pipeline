@@ -9,8 +9,8 @@ Type=oneshot
 WorkingDirectory=/root/rss-pipeline
 Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=ANIME_CONCURRENCY=3
-ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime work --limit 6 --review-limit 12 --base-url https://tomy.wutsuu0577.sbs/feeds
-TimeoutStartSec=45min
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime work --drain --base-url https://tomy.wutsuu0577.sbs/feeds
+TimeoutStartSec=infinity
 NoNewPrivileges=true
 PrivateTmp=true
 UMask=0077

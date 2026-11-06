@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from email.utils import parsedate_to_datetime
 
 import httpx
+from . import anime_retry
 
 
 def schema(db):
@@ -29,6 +30,15 @@ def schema(db):
     db.execute('''CREATE TABLE IF NOT EXISTS anime_site_delivery_state (
         destination_key TEXT PRIMARY KEY,blocked_until INTEGER NOT NULL,last_error TEXT)''')
     db.execute('CREATE INDEX IF NOT EXISTS anime_site_due ON anime_site_outbox(delivered_at,next_retry,lease_until)')
+    if 'archived_at' not in {r[1] for r in db.execute('PRAGMA table_info(anime_site_outbox)')}:
+        db.execute('ALTER TABLE anime_site_outbox ADD COLUMN archived_at INTEGER')
+
+
+def archive_exhausted(db,now):
+    rows=db.execute('''UPDATE anime_site_outbox SET archived_at=?,next_retry=0,lease_until=0
+        WHERE delivered_at IS NULL AND attempts>=3 AND archived_at IS NULL
+        RETURNING event_id,attempts,last_error''',(now,)).fetchall()
+    for row in rows:anime_retry.record(db,'website_delivery',row['event_id'],row['attempts'],row['last_error'] or 'attempt_budget_exhausted',now)
 
 
 def iso(stamp):
@@ -94,19 +104,21 @@ def enqueue(db,row,now,retention):
 
 def status(db,now):
     row=db.execute('''SELECT count(*) total,sum(last_error IS NOT NULL) failures,min(created_at) oldest
-        FROM anime_site_outbox WHERE delivered_at IS NULL AND expires_at>=?''',(now,)).fetchone()
+        FROM anime_site_outbox WHERE delivered_at IS NULL AND archived_at IS NULL AND attempts<3 AND expires_at>=?''',(now,)).fetchone()
+    archived=db.execute('SELECT count(*) FROM anime_site_outbox WHERE delivered_at IS NULL AND (archived_at IS NOT NULL OR attempts>=3) AND expires_at>=?',(now,)).fetchone()[0]
     last=db.execute('SELECT max(delivered_at) FROM anime_site_outbox').fetchone()[0]
     return {'configured':bool(os.environ.get('ANIME_SITE_WEBHOOK_URL')),
         'authenticationConfigured':bool(os.environ.get('ANIME_SITE_WEBHOOK_TOKEN')),
-        'pending':row['total'],'retrying':row['failures'] or 0,'oldestQueuedAt':row['oldest'],
+        'pending':row['total'],'retrying':row['failures'] or 0,'archived':archived,'oldestQueuedAt':row['oldest'],
         'lastDeliveredAt':last}
 
 
 def article_status(db,article_id):
-    row=db.execute('SELECT event_id,version,delivered_at,last_error,next_retry FROM anime_site_outbox WHERE article_id=? ORDER BY version DESC LIMIT 1',(article_id,)).fetchone()
+    row=db.execute('SELECT event_id,version,delivered_at,last_error,next_retry,attempts,archived_at FROM anime_site_outbox WHERE article_id=? ORDER BY version DESC LIMIT 1',(article_id,)).fetchone()
     if not row:return {'state':'not_queued'}
     state='delivered' if row['delivered_at'] is not None else ('awaiting_configuration' if not os.environ.get('ANIME_SITE_WEBHOOK_URL') else 'retry_pending' if row['last_error'] else 'queued')
-    return {'state':state,'eventId':row['event_id'],'version':row['version'],'deliveredAt':row['delivered_at'],'lastError':row['last_error'],'nextRetryAt':row['next_retry']}
+    if row['delivered_at'] is None and (row['archived_at'] is not None or row['attempts']>=3):state='archived_failed'
+    return {'state':state,'eventId':row['event_id'],'version':row['version'],'deliveredAt':row['delivered_at'],'lastError':row['last_error'],'nextRetryAt':row['next_retry'],'attempts':row['attempts'],'archivedAt':row['archived_at']}
 
 
 def wire_payload(row):
@@ -143,10 +155,10 @@ def deliver_due(db,client,now,limit=10):
         _public_url(target)
     except (ValueError,OSError):return {**report,'state':'invalid_destination'}
     rows=db.execute('''SELECT * FROM anime_site_outbox WHERE delivered_at IS NULL
-        AND next_retry<=? AND lease_until<=? AND expires_at>=? ORDER BY version LIMIT ?''',(now,now,now,limit)).fetchall()
+        AND archived_at IS NULL AND attempts<3 AND next_retry<=? AND lease_until<=? AND expires_at>=? ORDER BY version LIMIT ?''',(now,now,now,limit)).fetchall()
     for row in rows:
         claimed=db.execute('''UPDATE anime_site_outbox SET lease_until=? WHERE event_id=?
-            AND delivered_at IS NULL AND lease_until<=? AND next_retry<=?''',(now+120,row['event_id'],now,now)).rowcount
+            AND delivered_at IS NULL AND archived_at IS NULL AND attempts<3 AND lease_until<=? AND next_retry<=?''',(now+120,row['event_id'],now,now)).rowcount
         db.commit()
         if not claimed:continue
         raw=wire_payload(row)
@@ -174,8 +186,10 @@ def deliver_due(db,client,now,limit=10):
         except (ValueError,TypeError):error='site_invalid_ack'
         if error:
             delay=max(min(21600,60*2**min(row['attempts'],9)),min(86400,retry_after))
-            db.execute('UPDATE anime_site_outbox SET attempts=attempts+1,next_retry=?,lease_until=0,last_error=? WHERE event_id=?',
-                       (now+delay,error,row['event_id']))
+            exhausted=row['attempts']+1>=anime_retry.MAX_ATTEMPTS
+            db.execute('UPDATE anime_site_outbox SET attempts=attempts+1,next_retry=?,lease_until=0,last_error=?,archived_at=? WHERE event_id=?',
+                       (0 if exhausted else now+delay,error,now if exhausted else None,row['event_id']))
+            anime_retry.record(db,'website_delivery',row['event_id'],row['attempts']+1,error,now)
             db.execute('INSERT OR REPLACE INTO anime_site_delivery_state VALUES (?,?,?)',(destination,now+delay,error))
             report['failed']+=1
             print(json.dumps({'stage':'website_delivery','eventId':row['event_id'],'error':error}))
@@ -206,7 +220,8 @@ def configure(path,target,token):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['enqueue','deliver','status','configure'])
+    parser.add_argument('command',choices=['enqueue','deliver','status','configure','requeue'])
+    parser.add_argument('--event-id')
     parser.add_argument('--db',type=Path,default=Path('/root/rss-pipeline/anime.db'))
     parser.add_argument('--env-file',type=Path,default=Path('/root/.config/anime-rss/env'))
     parser.add_argument('--limit',type=int,default=20)
@@ -221,6 +236,11 @@ def main():
     if not 1<=args.limit<=200:parser.error('--limit must be 1-200')
     with closing(connect(args.db)) as db:
         now=int(time.time())
+        if args.command=='requeue':
+            if not args.event_id:parser.error('requeue requires --event-id')
+            count=db.execute('''UPDATE anime_site_outbox SET archived_at=NULL,attempts=0,next_retry=0,last_error=NULL,lease_until=0
+                WHERE event_id=? AND archived_at IS NOT NULL AND delivered_at IS NULL AND expires_at>=?''',(args.event_id,now)).rowcount
+            db.commit();print(json.dumps({'requeued':count}));return
         if args.command=='status':print(json.dumps(status(db,now)));return
         if args.command=='enqueue':
             retention=int(os.environ.get('ANIME_RETENTION_DAYS','15'))
@@ -229,9 +249,10 @@ def main():
             db.commit()
             print(json.dumps({'enqueued':db.execute('SELECT count(*) FROM anime_site_outbox').fetchone()[0]-before}));return
         if args.retry_now:
-            db.execute('UPDATE anime_site_outbox SET next_retry=0 WHERE delivered_at IS NULL')
+            db.execute('UPDATE anime_site_outbox SET next_retry=0 WHERE delivered_at IS NULL AND archived_at IS NULL AND attempts<3')
             target=os.environ.get('ANIME_SITE_WEBHOOK_URL','')
             db.execute('DELETE FROM anime_site_delivery_state WHERE destination_key=?',(hashlib.sha256(target.encode()).hexdigest(),));db.commit()
+        archive_exhausted(db,now)
         db.execute('DELETE FROM anime_site_outbox WHERE expires_at<?',(now,));db.commit()
         with httpx.Client() as client:print(json.dumps(deliver_due(db,client,now,args.limit)))
 

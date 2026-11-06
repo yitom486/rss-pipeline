@@ -30,7 +30,7 @@ uv run python -m rss_pipeline.anime_ops verify-backup --file /path/to/snapshot.d
 anime-rss-monitor.timer每轮结束5分钟后再次检查，不调用模型：
 
 - 待处理达到100条，或最早待处理超过1小时：warning；超过6小时：critical。
-- 3条及以上任务处于错误/重试状态：warning。审核正常skip/hold不计作处理失败。
+- 3条及以上任务处于错误/重试状态：warning。每条整理/网站投递/可选告警发送最多尝试3次（含首次），第3次失败停止自动重试并归档；有失败归档单独提示。当前上游来稿不再按选材评分skip/hold。
 - worker正常完成后超过10分钟未再活动，或单次运行超过50分钟：critical；worker报告失败立即critical。
 - 备份失败、上次验证成功超过26小时：critical。首次部署没有备份记录时有1小时观察期；没有worker心跳时有50分钟观察期。
 - worker计数包含审稿与正文阶段的部分失败，不能仅凭systemd退出码0就判定业务全部成功。任务运行状态写入独立ops表。

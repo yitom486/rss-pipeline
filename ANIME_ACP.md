@@ -6,7 +6,7 @@
 
 - anime-rss-acp.service常驻Python协议管理器，持有opencode2 acp及其私有OpenCode服务子进程；多条任务复用同一个ACP连接，不为每篇启动OpenCode。
 - anime-rss-process.service仍按批处理数据库队列，After/Requires依赖ACP服务；ACP完成握手、模型能力读取、私有socket创建后才通知systemd就绪。该依赖只用于处理服务，不绑定公开接收/订阅服务。
-- 当前push模式使用同一调度进程中的3个编辑线程，每轮总容量6篇。线程各有独立SQLite连接和HTTP连接池；中央调度一次选出互不重复的任务，沿用进程级process文件锁阻止重复批次。网络和推理期间不持有数据库写锁；崩溃后未提交成品仍在待处理队列，下轮可恢复。
+- 当前push模式使用同一调度进程中的3个编辑线程，持续排空所有可处理稿件，某一路完成立即补下一条。线程各有独立SQLite连接和HTTP连接池；中央调度一次选出互不重复的任务，沿用进程级process文件锁阻止重复批次。网络和推理期间不持有数据库写锁；崩溃后未提交成品仍在待处理队列，下轮可恢复。
 - 单个常驻OpenCode ACP进程允许最多3个并发会话，按sessionId分别维护正文、工具、权限次数和取消状态，JSON-RPC按请求ID分发，协议写入逐帧保护。初始化受独立锁保护，避免三路同时启动多个原生进程；某会话删除失败不终止其他正在处理的会话。私有health响应包含concurrency和activeSessions。
 - 上游决定选题，本机不再批次选稿。核查计划与单篇编译各使用独立ACP会话，避免上下文串稿。Go密钥通过原私有env导入专用OpenCode凭据库，并限定Go provider，无自动切换其他模型、计费入口或HTTP回退。
 - /run/anime-rss-acp为0700运行目录；acp.sock为0600。原稿和凭据不通过公网ACP接口传输。OpenCode使用独立XDG配置/数据目录，不改变用户其他OpenCode会话。
@@ -43,3 +43,26 @@ uv run python -m rss_pipeline.anime status
 - 211项测试通过，覆盖同一进程多会话、权限拒绝、断连取消、429/超时/进程退出、无HTTP自动回退、出处核查与原有接收/发布逻辑。初期遇到429与取消的试稿没有发布不完整内容。
 - 三线程升级完整回归234项通过；新增真实线程重叠、独立连接、任务不重复、单篇失败隔离、共享限流阻止后续任务，以及一个假ACP子进程交错输出3会话、定向取消隔离。生产原生2.0.32已观察同一PID同时3个activeSessions，并有真实稿件通过ACP完成保存和网站确认。
 - 切换前数据库已经做可恢复备份。需要维护回滚时，可显式将ANIME_AI_BACKEND改回http，恢复对应服务依赖后重启处理；没有自动回退，不需改变数据库或订阅者配置。
+
+## 持续处理与失败归档
+
+生产work --drain持续保持最多3路，不再每6篇停一次；可处理队列清空，或只剩等待重试/供应商冷却的任务时结束本轮，timer最多60秒后继续检查。服务超时设为infinity，调度每30秒写心跳，单次模型/网页请求仍有原有超时保护；不会因为积压超过45分钟而强行杀掉整轮。
+
+整理、网站投递及可选告警发送均最多自动尝试3次（首次计入，共最多两次自动重试）。第三次失败后归档，不再自动调用，保留安全错误日志。等待全局冷却、没有网址/令牌而未发送的任务不消耗尝试次数；网站发送失败不会重新整理已成功成品。历史已超过3次的未完成任务直接归档，不再追加一次。
+
+认证ops显示queue.archived和websiteDelivery.archived；批次state=archived_failed表示停止重试等待排查，settled不等于allPublished。归档并非选材过滤，且原稿/成品/记录继续遵守15天保留窗口。
+
+排查命令（不输出密钥）：
+
+```bash
+uv run python -m rss_pipeline.anime failures
+```
+
+修复原因后才显式重新启用指定任务，失败历史不删除：
+
+```bash
+uv run python -m rss_pipeline.anime requeue --article-id <文章ID>
+uv run python -m rss_pipeline.anime_site requeue --event-id <投递事件ID>
+```
+
+普通--retry-now不会复活已经归档的网站任务。重新接收同一URL也不会自动重置归档预算。

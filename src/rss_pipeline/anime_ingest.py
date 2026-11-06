@@ -139,7 +139,7 @@ def accept(db,payload,now,retention):
                 db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=?',
                            (json.dumps(item['images'],ensure_ascii=False),now,row['id']))
             # Published prose keeps its true input scope until a successful rewrite.
-            if row['result'] is None:
+            if row['result'] is None and row['archived_at'] is None and row['attempts']<3:
                 changed=(row['intake_mode']!='push' or any(row[k]!=item[k] for k in ('title','excerpt','material','input_scope','language')))
                 db.execute('''UPDATE anime_articles SET material=?,input_scope=?,title=?,excerpt=?,language=?,source=?,content_hash=? WHERE id=?''',
                            (item['material'],item['input_scope'],item['title'],item['excerpt'],item['language'],item['source'],fingerprint(item),row['id']))

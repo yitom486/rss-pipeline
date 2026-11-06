@@ -14,13 +14,18 @@ import tempfile
 import time
 
 import httpx
-from . import anime_alerts,anime_site
+from . import anime_alerts,anime_site,anime_retry
 
 DEFAULT_BACKUPS=Path('/root/.config/anime-rss/backups/daily')
 
 
 def schema(db):
     db.executescript('''
+        CREATE TABLE IF NOT EXISTS anime_ops_progress (
+            name TEXT PRIMARY KEY,heartbeat_at INTEGER NOT NULL,report TEXT);
+        CREATE TABLE IF NOT EXISTS anime_alert_attempts (
+            task_id TEXT PRIMARY KEY,attempts INTEGER NOT NULL DEFAULT 0,
+            archived_at INTEGER,last_error TEXT,created_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS anime_ops_runs (
             name TEXT PRIMARY KEY, started_at INTEGER NOT NULL,
             finished_at INTEGER, status TEXT NOT NULL, report TEXT);
@@ -39,9 +44,16 @@ def schema(db):
 
 
 def start_run(db,name,now):
+    db.execute('DELETE FROM anime_ops_progress WHERE name=?',(name,))
     db.execute('''INSERT INTO anime_ops_runs VALUES (?,?,NULL,'running',NULL)
         ON CONFLICT(name) DO UPDATE SET started_at=excluded.started_at,
         finished_at=NULL,status='running',report=NULL''',(name,now))
+    db.commit()
+
+
+def heartbeat(db,report,now):
+    safe={k:report[k] for k in ('processed','failed','deferred_until') if k in report}
+    db.execute('INSERT OR REPLACE INTO anime_ops_progress VALUES (?,?,?)',('worker',now,json.dumps(safe)))
     db.commit()
 
 
@@ -49,7 +61,7 @@ def finish_run(db,name,report,now,status=None):
     if status is None:
         status='degraded' if report.get('failed',0) or report.get('editorial',{}).get('failed',0) else 'ok'
     # Reports contain counts and safe codes, never raw credentials or inference payloads.
-    safe={k:report[k] for k in ('processed','failed','deferred_until','editorial','error','backup') if k in report}
+    safe={k:report[k] for k in ('processed','failed','archived','stopReason','deferred_until','editorial','error','backup') if k in report}
     db.execute('UPDATE anime_ops_runs SET finished_at=?,status=?,report=? WHERE name=?',
                (now,status,json.dumps(safe,ensure_ascii=False),name))
     db.commit()
@@ -87,6 +99,8 @@ def batch_status(db,batch_id,now,retention):
             processed=old.get('processed_at') if old else None
         elif article['result'] is not None:
             state='published';processed=article['processed_at']
+        elif article['archived_at'] is not None or article['attempts']>=3:
+            state='archived_failed';error=article['last_error'];reason='最多3次处理仍失败，停止自动重试，等待人工排查'
         elif article['intake_mode']!='push' and article['decision'] in ('skip','hold'):
             state={'skip':'skipped','hold':'held'}[article['decision']];reason=article['reason']
         elif article['last_error'] or (article['intake_mode']!='push' and article['decision']=='error'):
@@ -95,7 +109,7 @@ def batch_status(db,batch_id,now,retention):
             state='awaiting_review'
         else:state='queued'
         totals[state]=totals.get(state,0)+1
-        rows.append({**ref,'state':state,'processedAt':processed,'reason':reason,'lastError':error,'siteDelivery':anime_site.article_status(db,ref['articleId'])})
+        rows.append({**ref,'state':state,'processedAt':processed,'reason':reason,'lastError':error,'attempts':article['attempts'] if article else None,'archivedAt':article['archived_at'] if article else None,'siteDelivery':anime_site.article_status(db,ref['articleId'])})
     pending=sum(totals.get(k,0) for k in ('retry_pending','awaiting_review','queued'))
     return {'batchId':batch_id,'receivedAt':batch['received_at'],'counts':totals,
             'settled':pending==0,'allPublished':all(r['state']=='published' for r in rows),'items':rows}
@@ -106,16 +120,21 @@ def metrics(db,now):
     queue=db.execute('''SELECT count(*) AS total,min(coalesce(a.upstream_received_at,a.first_seen)) AS oldest,
         sum(CASE WHEN a.last_error IS NOT NULL OR (a.intake_mode!='push' AND r.decision='error') THEN 1 ELSE 0 END) AS errors
         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON a.id=r.article_id
-        WHERE a.result IS NULL AND (?!='push' OR a.intake_mode='push')
+        WHERE a.result IS NULL AND a.archived_at IS NULL AND a.attempts<3 AND (?!='push' OR a.intake_mode='push')
         AND (a.intake_mode='push' OR coalesce(r.decision,'') NOT IN ('skip','hold'))''',(mode,)).fetchone()
+    archived=db.execute("SELECT count(*) FROM anime_articles WHERE result IS NULL AND (archived_at IS NOT NULL OR attempts>=3) AND (?!='push' OR intake_mode='push')",(mode,)).fetchone()[0]
     worker=db.execute("SELECT * FROM anime_ops_runs WHERE name='worker'").fetchone()
+    if worker:
+        worker=dict(worker)
+        progress=db.execute("SELECT * FROM anime_ops_progress WHERE name='worker'").fetchone()
+        if progress and worker['status']=='running':worker.update(heartbeatAt=progress['heartbeat_at'],progress=json.loads(progress['report']))
     backup_run=db.execute("SELECT * FROM anime_ops_runs WHERE name='backup'").fetchone()
     backup=db.execute('SELECT * FROM anime_ops_backups ORDER BY verified_at DESC LIMIT 1').fetchone()
     monitor=db.execute('SELECT * FROM anime_ops_monitor WHERE id=1').fetchone()
     alerts=[dict(r) for r in db.execute('SELECT key,severity,first_seen,last_seen,detail FROM anime_ops_alerts WHERE resolved_at IS NULL')]
     for alert in alerts:alert['detail']=json.loads(alert['detail'])
     return {'websiteDelivery':anime_site.status(db,now),'checkedAt':now,'intakeMode':mode,'aiBackend':os.environ.get('ANIME_AI_BACKEND','http'),
-        'queue':{'pending':queue['total'],'retrying':queue['errors'] or 0,
+        'queue':{'pending':queue['total'],'retrying':queue['errors'] or 0,'archived':archived,
                  'oldestReceivedAt':queue['oldest'],'oldestAgeSeconds':max(0,now-queue['oldest']) if queue['oldest'] is not None else 0},
         'worker':dict(worker) if worker else None,
         'backup':dict(backup) if backup else None,'backupRun':dict(backup_run) if backup_run else None,
@@ -131,10 +150,11 @@ def evaluate(snapshot,now,observed_since):
     if q['pending']>=100 or (q['pending'] and q['oldestAgeSeconds']>=3600):
         problems['queue_backlog']=('critical' if q['oldestAgeSeconds']>=21600 else 'warning',q)
     if q['retrying']>=3:problems['processing_failures']=('warning',{'retrying':q['retrying']})
+    if q.get('archived',0):problems['archived_failures']=('warning',{'archived':q['archived']})
     worker=snapshot['worker']
     if worker:
         if worker['status']=='failed':problems['worker_failed']=('critical',{'finishedAt':worker['finished_at']})
-        reference=worker['started_at'] if worker['status']=='running' else worker['finished_at'] or worker['started_at']
+        reference=max(worker['started_at'],worker.get('heartbeatAt',0)) if worker['status']=='running' else worker['finished_at'] or worker['started_at']
         limit=3000 if worker['status']=='running' else 600
         if now-reference>limit:problems['worker_stale']=('critical',{'lastActivityAt':reference,'status':worker['status']})
     elif now-observed_since>3000:problems['worker_stale']=('critical',{'status':'no_heartbeat'})
@@ -142,9 +162,9 @@ def evaluate(snapshot,now,observed_since):
     if (backup and now-backup['verified_at']>93600) or (not backup and now-observed_since>3600):
         problems['backup_stale']=('critical',{'lastVerifiedAt':backup['verified_at'] if backup else None})
     website=snapshot.get('websiteDelivery',{})
-    if website.get('configured') and (not website.get('authenticationConfigured') or website.get('retrying',0)>=3
+    if website.get('configured') and (website.get('archived',0) or not website.get('authenticationConfigured') or website.get('retrying',0)>=3
             or (website.get('pending') and now-(website.get('oldestQueuedAt') or now)>=3600)):
-        problems['website_delivery']=('warning',{'pending':website.get('pending',0),'retrying':website.get('retrying',0),'authenticationConfigured':website.get('authenticationConfigured',False)})
+        problems['website_delivery']=('warning',{'pending':website.get('pending',0),'retrying':website.get('retrying',0),'archived':website.get('archived',0),'authenticationConfigured':website.get('authenticationConfigured',False)})
     run=snapshot['backupRun']
     if run and run['status']=='failed':problems['backup_failed']=('critical',{'finishedAt':run['finished_at']})
     return problems
@@ -168,7 +188,7 @@ def monitor(db,now,client=None):
         if old['key'] not in problems:
             db.execute('UPDATE anime_ops_alerts SET resolved_at=? WHERE key=?',(now,old['key']))
             changed.add(old['key'])
-    events=[];outgoing=[]
+    events=[];outgoing=[];notification_ids=[]
     for alert in db.execute('SELECT * FROM anime_ops_alerts').fetchall():
         active=alert['resolved_at'] is None
         event='alert' if active else 'resolved'
@@ -178,10 +198,21 @@ def monitor(db,now,client=None):
             db.execute('UPDATE anime_ops_alerts SET last_logged_at=? WHERE key=?',(now,alert['key']))
             events.append(data)
         if (active and (alert['key'] in changed or not alert['last_notified_at'] or now-alert['last_notified_at']>=21600)) or (not active and alert['last_notified_at']>0 and alert['last_notified_at']<alert['resolved_at']):
-            outgoing.append(data)
+            identity=f"{alert['key']}:{alert['first_seen']}:{alert['severity']}:{event}"
+            attempts=db.execute('SELECT attempts FROM anime_alert_attempts WHERE task_id=?',(identity,)).fetchone()
+            if attempts is None or attempts['attempts']<anime_retry.MAX_ATTEMPTS:
+                outgoing.append(data);notification_ids.append(identity)
     delivery='not_configured'
     if os.environ.get('ANIME_ALERT_WEBHOOK'):
         delivery=anime_alerts.deliver(outgoing,client) if outgoing else 'idle'
+        for identity in notification_ids:
+            db.execute('''INSERT INTO anime_alert_attempts(task_id,attempts,created_at) VALUES (?,1,?)
+                ON CONFLICT(task_id) DO UPDATE SET attempts=attempts+1''',(identity,now))
+            attempt=db.execute('SELECT attempts FROM anime_alert_attempts WHERE task_id=?',(identity,)).fetchone()[0]
+            if delivery!='sent':
+                db.execute('UPDATE anime_alert_attempts SET archived_at=?,last_error=? WHERE task_id=?',
+                           (now if attempt>=3 else None,delivery,identity))
+                anime_retry.record(db,'alert_delivery',identity,attempt,delivery,now)
         if delivery=='sent':
             for event in outgoing:
                 db.execute('UPDATE anime_ops_alerts SET last_notified_at=? WHERE key=?',(now,event['key']))

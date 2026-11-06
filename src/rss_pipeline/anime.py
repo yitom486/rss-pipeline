@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, closing
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import fcntl
 import hashlib
 import html
@@ -32,7 +32,7 @@ from . import anime_sources
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
-from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site
+from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site, anime_retry
 from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -243,7 +243,8 @@ def connect(path):
                   'event_data': 'TEXT', 'publication_kind': "TEXT NOT NULL DEFAULT 'article'",
                   'revision': 'INTEGER NOT NULL DEFAULT 1', 'change_note': 'TEXT',
                   'source_published_at': 'INTEGER', 'source_type': 'TEXT', 'images': "TEXT NOT NULL DEFAULT '[]'", 'media_checked_at':'INTEGER NOT NULL DEFAULT 0',
-                  'intake_mode':"TEXT NOT NULL DEFAULT 'local'", 'upstream_data':'TEXT','upstream_received_at':'INTEGER'}
+                  'intake_mode':"TEXT NOT NULL DEFAULT 'local'", 'upstream_data':'TEXT','upstream_received_at':'INTEGER',
+                  'archived_at':'INTEGER'}
     for column, declaration in migrations.items():
         if column not in columns:
             db.execute(f'ALTER TABLE anime_articles ADD COLUMN {column} {declaration}')
@@ -254,6 +255,7 @@ def connect(path):
         published_at INTEGER NOT NULL, first_seen INTEGER NOT NULL,
         snapshot TEXT NOT NULL, archived_at INTEGER NOT NULL)''')
     anime_site.schema(db)
+    anime_retry.schema(db)
     anime_ops.schema(db)
     anime_ingest.schema(db)
     if 'upstream_received_at' not in columns:
@@ -363,6 +365,8 @@ def prune(db, now, retention):
     db.execute('DELETE FROM anime_ingest_batches WHERE received_at<?',(cutoff,))
     db.execute('DELETE FROM anime_ops_alerts WHERE coalesce(resolved_at,last_seen)<?',(cutoff,))
     db.execute('DELETE FROM anime_site_outbox WHERE created_at<? OR expires_at<?',(cutoff,now))
+    db.execute('DELETE FROM anime_failure_log WHERE created_at<?',(cutoff,))
+    db.execute('DELETE FROM anime_alert_attempts WHERE created_at<?',(cutoff,))
     db.commit()
     return count
 
@@ -457,12 +461,12 @@ def enrich(client, item, material, scope):
 def generation_queue(db, limit, now, channel='all'):
     if os.environ.get('ANIME_INTAKE_MODE')=='push':
         return db.execute('''SELECT * FROM anime_articles WHERE intake_mode='push'
-            AND result IS NULL AND next_retry<=? AND (?='all' OR channel=?)
+            AND result IS NULL AND archived_at IS NULL AND attempts<3 AND next_retry<=? AND (?='all' OR channel=?)
             ORDER BY coalesce(upstream_received_at,first_seen),id LIMIT ?''',
             (now,channel,channel,limit)).fetchall()
     rows = db.execute('''SELECT a.*,coalesce(r.score,0) AS editorial_score
         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
-        WHERE a.result IS NULL AND a.next_retry<=? AND (?='all' OR a.channel=?)
+        WHERE a.result IS NULL AND a.archived_at IS NULL AND a.attempts<3 AND a.next_retry<=? AND (?='all' OR a.channel=?)
         AND (?!='push' OR a.intake_mode='push')
         AND (a.intake_mode='push' OR a.channel!='anime' OR (r.decision='publish' AND r.score>=?))
         ORDER BY a.published_at DESC,editorial_score DESC,a.id''',
@@ -496,7 +500,7 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
     if article_id:
         rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NOT NULL', (article_id,)).fetchall()
     elif pending_id:
-        rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NULL', (pending_id,)).fetchall()
+        rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NULL AND archived_at IS NULL AND attempts<3', (pending_id,)).fetchall()
     counts = {'processed': 0, 'failed': 0}
     cms_token = None
     for row in rows:
@@ -559,9 +563,7 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
             counts['processed'] += 1
         except AIError as exc:
             blocked=record_backoff(db,exc,int(time.time()))
-            retry = max(blocked,now + min(86400, 300 * 2 ** min(item['attempts'], 8)))
-            db.execute('''UPDATE anime_articles SET attempts=attempts+1,last_error=?,
-                          next_retry=? WHERE id=?''', (str(exc), retry, item['id']))
+            record_processing_failure(db,item['id'],str(exc),now,blocked)
             counts['failed'] += 1
             print(json.dumps({'article': item['id'][:12], 'stage':'inference', 'error': str(exc)}))
         db.commit()
@@ -576,7 +578,27 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
     return counts
 
 
-def process_parallel(db,limit,now,channel='all',workers=3):
+def record_processing_failure(db,identity,error,now,blocked=0):
+    row=db.execute('SELECT attempts,result FROM anime_articles WHERE id=?',(identity,)).fetchone()
+    if not row:return
+    attempt=row['attempts']+1
+    exhausted=row['result'] is None and attempt>=anime_retry.MAX_ATTEMPTS
+    retry=0 if exhausted else max(blocked,now+min(86400,300*2**min(row['attempts'],8)))
+    db.execute('UPDATE anime_articles SET attempts=?,last_error=?,next_retry=?,archived_at=? WHERE id=?',
+               (attempt,error,retry,now if exhausted else None,identity))
+    anime_retry.record(db,'processing',identity,attempt,error,now)
+
+
+def archive_exhausted(db,now):
+    rows=db.execute('''UPDATE anime_articles SET archived_at=?,next_retry=0 WHERE result IS NULL
+        AND attempts>=3 AND archived_at IS NULL RETURNING id,attempts,last_error''',(now,)).fetchall()
+    for row in rows:anime_retry.record(db,'processing',row['id'],row['attempts'],row['last_error'] or 'attempt_budget_exhausted',now)
+    anime_site.archive_exhausted(db,now)
+    db.commit()
+    return len(rows)
+
+
+def process_parallel(db,limit,now,channel='all',workers=3,*,drain=False):
     """One flock-protected scheduler assigns each distinct article once per batch.
 
     Each lane owns its DB connection and HTTP pool. Only short writes hold SQLite
@@ -585,9 +607,9 @@ def process_parallel(db,limit,now,channel='all',workers=3):
     """
     blocked=cooldown_until(db,now)
     if blocked:return {'processed':0,'failed':0,'deferred_until':blocked}
-    rows=generation_queue(db,limit,now,channel)
+    rows=generation_queue(db,limit,now,channel) if not drain else []
     report={'processed':0,'failed':0}
-    if not rows:return report
+    if not rows and not drain:return report
     path=Path(db.execute('PRAGMA database_list').fetchone()['file'])
     if not str(path) or str(path)=='.':raise ValueError('Parallel processing requires a file database')
     def execute(identity):
@@ -597,16 +619,34 @@ def process_parallel(db,limit,now,channel='all',workers=3):
             try:return process(task_db,task_client,1,int(time.time()),channel,pending_id=identity)
             except Exception:
                 task_db.rollback()
-                task_db.execute('''UPDATE anime_articles SET last_error='AI_worker_error',next_retry=?
-                    WHERE id=? AND result IS NULL''',(int(time.time())+300,identity));task_db.commit()
+                row=task_db.execute('SELECT result FROM anime_articles WHERE id=?',(identity,)).fetchone()
+                if row and row['result'] is None:
+                    record_processing_failure(task_db,identity,'AI_worker_error',int(time.time()));task_db.commit()
                 print(json.dumps({'stage':'parallel_worker','article':identity[:12],'error':'AI_worker_error'}))
                 return {'processed':0,'failed':1}
-    with ThreadPoolExecutor(max_workers=max(1,min(3,workers)),thread_name_prefix='anime-editor') as pool:
-        futures=[pool.submit(execute,row['id']) for row in rows]
-        for future in as_completed(futures):
-            result=future.result()
-            for key in ('processed','failed'):report[key]+=result.get(key,0)
-            if result.get('deferred_until'):report['deferred_until']=max(report.get('deferred_until',0),result['deferred_until'])
+    workers=max(1,min(3,workers))
+    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='anime-editor') as pool:
+        futures={pool.submit(execute,row['id']):row['id'] for row in rows}
+        while True:
+            if drain and not cooldown_until(db,int(time.time())):
+                candidates=generation_queue(db,workers*2,int(time.time()),channel)
+                for row in candidates:
+                    if len(futures)>=workers:break
+                    if row['id'] not in futures.values():futures[pool.submit(execute,row['id'])]=row['id']
+            if not futures:break
+            done,_=wait(futures,timeout=30,return_when=FIRST_COMPLETED)
+            for future in done:
+                futures.pop(future)
+                result=future.result()
+                for key in ('processed','failed'):report[key]+=result.get(key,0)
+                if result.get('deferred_until'):report['deferred_until']=max(report.get('deferred_until',0),result['deferred_until'])
+            if drain:anime_ops.heartbeat(db,report,int(time.time()))
+        if drain:
+            blocked=cooldown_until(db,int(time.time()))
+            remaining=db.execute('''SELECT min(next_retry) FROM anime_articles WHERE result IS NULL
+                AND intake_mode='push' AND archived_at IS NULL AND attempts<3
+                AND (?='all' OR channel=?)''',(channel,channel)).fetchone()[0]
+            report['stopReason']='cooldown' if blocked else 'waiting_retry' if remaining is not None else 'queue_empty'
     return report
 
 
@@ -962,13 +1002,14 @@ def collect(db, client, sources, now, retention, force=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['collect', 'run', 'work', 'media', 'review', 'rewrite', 'publish', 'status', 'import-feed', 'serve'])
+    parser.add_argument('command', choices=['collect', 'run', 'work', 'media', 'review', 'rewrite', 'publish', 'status', 'import-feed', 'serve','failures','requeue'])
+    parser.add_argument('--drain',action='store_true',help='Keep three lanes busy until no ready upstream tasks remain')
     parser.add_argument('--env-file', type=Path, default=Path('/root/.config/anime-rss/env'))
     parser.add_argument('--db', type=Path, default=ROOT / 'anime.db')
     parser.add_argument('--output', type=Path, default=ROOT / 'reports/anime-rss/public')
     parser.add_argument('--base-url', default=None)
     parser.add_argument('--sources', type=Path, help='JSON array of name/url/channel objects')
-    parser.add_argument('--limit', type=int, default=3, help='Maximum article-generation requests (0-20); editorial batch is separate')
+    parser.add_argument('--limit', type=int, default=3, help='Maximum requests without --drain (0-20); --drain empties the ready queue')
     parser.add_argument('--review-limit', type=int, default=20, help='Japanese candidates per editorial batch (1-30)')
     parser.add_argument('--article-id', help='Published article ID to rewrite without changing its GUID')
     parser.add_argument('--file', type=Path, help='Local RSS/Atom file for import-feed')
@@ -982,6 +1023,7 @@ def main():
     args = parser.parse_args()
     if args.command == 'rewrite' and not args.article_id:
         parser.error('rewrite requires --article-id')
+    if args.command=='requeue' and not args.article_id:parser.error('requeue requires --article-id')
     load_env(args.env_file)
     retention = int(os.environ.get('ANIME_RETENTION_DAYS', '15'))
     if os.environ.get('ANIME_INTAKE_MODE')=='push' and args.command in ('collect','run','media'):
@@ -994,7 +1036,7 @@ def main():
         return
     args.db.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        kinds = ('collect','process') if args.command=='run' else (
+        kinds = () if args.command in ('status','failures','requeue') else ('collect','process') if args.command=='run' else (
             ('collect',) if args.command in ('collect','import-feed') else ('process',))
         for kind in kinds:
             lock=stack.enter_context(args.db.with_suffix('.'+kind+'.lock').open('a'))
@@ -1008,6 +1050,12 @@ def main():
             timeout=httpx.Timeout(25, connect=8), follow_redirects=False
         ) as client:
             now = int(time.time())
+            if args.command=='failures':
+                print(json.dumps([dict(r) for r in db.execute('SELECT * FROM anime_failure_log ORDER BY id DESC LIMIT 100')],ensure_ascii=False));return
+            if args.command=='requeue':
+                count=db.execute('''UPDATE anime_articles SET archived_at=NULL,attempts=0,next_retry=0,last_error=NULL
+                    WHERE id=? AND result IS NULL AND archived_at IS NOT NULL''',(args.article_id,)).rowcount
+                db.commit();print(json.dumps({'requeued':count}));return
             if args.command == 'status':
                 print(json.dumps({'articles': [dict(r) for r in db.execute(
                     'SELECT channel,count(*) AS total,sum(result IS NOT NULL) AS processed FROM anime_articles GROUP BY channel')],
@@ -1018,7 +1066,7 @@ def main():
                     'website_requests': [dict(r) for r in db.execute('SELECT host,blocked_until,last_status,failures FROM anime_host_requests')],
                     'pending': [dict(r) for r in db.execute('''SELECT a.channel,count(*) AS total,min(a.published_at) AS oldest,max(a.published_at) AS newest
                         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
-                        WHERE a.result IS NULL AND (?!='push' OR a.intake_mode='push')
+                        WHERE a.result IS NULL AND a.archived_at IS NULL AND a.attempts<3 AND (?!='push' OR a.intake_mode='push')
                         AND (a.intake_mode='push' OR a.channel!='anime' OR (r.decision='publish' AND r.score>=?)) GROUP BY a.channel''', (os.environ.get('ANIME_INTAKE_MODE','local'),anime_editorial.MIN_SCORE))],
                     'sources': [dict(r) for r in db.execute('SELECT * FROM anime_source_checks')],
                     'editorial': [dict(r) for r in db.execute('SELECT decision,count(*) AS total FROM anime_editorial_reviews GROUP BY decision')]}, ensure_ascii=False))
@@ -1026,6 +1074,7 @@ def main():
             report={}
             with anime_ops.track_worker(db,report,enabled=args.command=='work'):
                 report['pruned'] = prune(db, now, retention)
+                if args.command=='work':report['archived']=archive_exhausted(db,now)
                 if args.command in ('collect', 'run'):
                     sources = json.loads(args.sources.read_text()) if args.sources else DEFAULT_SOURCES
                     if any(s['channel'] not in ('anime', 'events') for s in sources):
@@ -1043,7 +1092,7 @@ def main():
                 parallel=args.command=='work' and os.environ.get('ANIME_INTAKE_MODE')=='push'
                 if parallel:
                     report.update(process_parallel(db,args.limit,int(time.time()),args.process_channel,
-                        int(os.environ.get('ANIME_CONCURRENCY','3'))))
+                        int(os.environ.get('ANIME_CONCURRENCY','3')),drain=args.drain))
                 elif args.command=='work':
                     first=process(db,client,min(1,args.limit),int(time.time()),args.process_channel)
                     report.update(first)

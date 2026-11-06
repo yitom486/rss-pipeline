@@ -70,6 +70,36 @@ def test_push_batch_status_ignores_old_editorial_decisions(tmp_path):
         assert anime_ops.batch_status(db,'ops-batch',now+16*86400,15) is None
 
 
+def test_archived_batch_and_live_worker_heartbeat_are_visible(tmp_path):
+    now=int(time.time())
+    with anime.connect(tmp_path/'archived-status.db') as db:
+        anime_ingest.accept(db,raw_batch(now),now,15)
+        db.execute("UPDATE anime_articles SET attempts=3,last_error='AI_invalid_name_choice'");db.commit()
+        anime.archive_exhausted(db,now)
+        status=anime_ops.batch_status(db,'ops-batch',now,15)
+        assert status['counts']=={'archived_failed':5} and status['settled'] and not status['allPublished']
+        anime_ops.start_run(db,'worker',now-4000)
+        anime_ops.heartbeat(db,{'processed':12,'failed':1},now)
+        snapshot=anime_ops.metrics(db,now)
+        assert snapshot['worker']['progress']=={'processed':12,'failed':1}
+        assert 'worker_stale' not in anime_ops.evaluate(snapshot,now,now)
+        assert 'archived_failures' in anime_ops.evaluate(snapshot,now,now)
+
+
+def test_alert_delivery_does_not_retry_same_incident_more_than_three_times(tmp_path,monkeypatch):
+    monkeypatch.setenv('ANIME_ALERT_WEBHOOK','https://example.org/private-hook')
+    calls=[]
+    monkeypatch.setattr(anime_ops.anime_alerts,'deliver',lambda *args:(calls.append(1) or 'delivery_failed'))
+    now=int(time.time())
+    with anime.connect(tmp_path/'three-alerts.db') as db:
+        anime_ingest.accept(db,raw_batch(now),now,15)
+        db.execute("UPDATE anime_articles SET last_error='AI_invalid_name_choice'");db.commit()
+        for i in range(5):anime_ops.monitor(db,now+i*300)
+        assert len(calls)==3
+        row=db.execute('SELECT * FROM anime_alert_attempts').fetchone()
+        assert row['attempts']==3 and row['archived_at'] is not None
+
+
 def test_fifteen_day_cleanup_removes_raw_results_receipts_and_versions(tmp_path):
     now=int(time.time())
     with anime.connect(tmp_path/'retention.db') as db:

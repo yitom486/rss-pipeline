@@ -156,6 +156,27 @@ def test_push_workflow_holds_local_backlog(tmp_path,monkeypatch):
         assert [r['url'] for r in anime.generation_queue(db,6,now)]==['https://example.org/story']
 
 
+def test_resending_archived_url_does_not_reset_budget_or_destroy_failure_input(tmp_path,monkeypatch):
+    now=int(time.time());payload=batch(now)
+    with anime.connect(tmp_path/'archived-ingest.db') as db:
+        anime_ingest.accept(db,payload,now,15)
+        db.execute("UPDATE anime_articles SET attempts=3,last_error='AI_unverified_name_choice'");db.commit()
+        anime.archive_exhausted(db,now)
+        original=db.execute('SELECT * FROM anime_articles').fetchone()
+        payload['batchId']='new-batch';payload['items'][0]['contentText']='更新的原稿'
+        anime_ingest.accept(db,payload,now+1,15)
+        row=db.execute('SELECT * FROM anime_articles').fetchone()
+        assert row['attempts']==3 and row['archived_at']==now
+        assert row['last_error']=='AI_unverified_name_choice' and row['material']==original['material']
+        history=db.execute('SELECT count(*) FROM anime_failure_log').fetchone()[0]
+        monkeypatch.setattr('sys.argv',['anime','requeue','--db',str(tmp_path/'archived-ingest.db'),
+            '--env-file',str(tmp_path/'no-env'),'--article-id',row['id']])
+        anime.main()
+        reset=db.execute('SELECT * FROM anime_articles').fetchone()
+        assert reset['archived_at'] is None and reset['attempts']==0 and reset['next_retry']==0
+        assert db.execute('SELECT count(*) FROM anime_failure_log').fetchone()[0]==history
+
+
 def test_upstream_takeover_rechecks_pending_local_skip_once(tmp_path):
     now=int(time.time());payload=batch(now)
     with anime.connect(tmp_path/'takeover.db') as db:

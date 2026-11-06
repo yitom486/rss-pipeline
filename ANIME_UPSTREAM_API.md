@@ -134,7 +134,7 @@ status = httpx.get(
 ).json()
 ```
 
-响应提供counts、items及每条state：queued待整理，retry_pending等待重试，published已发布，expired_or_superseded已过期或被替代。推送来稿忽略历史选稿记录，不再返回awaiting_review/skipped/held；重试附安全错误码lastError。settled=true表示没有自动待处理项，**不是全部已发布**；allPublished才表示回执内每条都处于已发布状态。查询不会触发模型任务。缺少批次ID返回422，找不到或超过15天窗口返回404。
+响应提供counts、items及每条state：queued待整理，retry_pending等待重试，archived_failed为最多3次失败后归档待排查，published已发布，expired_or_superseded已过期或被替代。推送来稿忽略历史选稿记录，不再返回awaiting_review/skipped/held；重试附安全错误码lastError。settled=true表示没有自动待处理项，**不是全部已发布**；allPublished才表示回执内每条都处于已发布状态。查询不会触发模型任务。缺少批次ID返回422，找不到或超过15天窗口返回404。
 
 `GET https://tomy.wutsuu0577.sbs/feeds/ops`提供受认证保护的队列、worker、备份和告警状态，retentionDays当前15；未认证访问返回401。两类查询均不缓存、不返回密钥，不能把推送令牌交给公开网站前端。
 

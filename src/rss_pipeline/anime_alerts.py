@@ -12,6 +12,7 @@ import httpx
 
 SLACK_HOSTS={'hooks.slack.com','hooks.slack-gov.com'}
 LABELS={'queue_backlog':'资讯处理积压','processing_failures':'处理任务等待重试',
+        'archived_failures':'处理失败已归档，等待排查',
         'worker_stale':'后台处理长时间未活动','worker_failed':'后台处理任务失败',
         'backup_stale':'数据库备份未按时完成','backup_failed':'数据库备份失败',
         'website_delivery':'网站成品推送异常','integration_test':'告警通道联通测试'}
@@ -46,6 +47,7 @@ def slack_payload(events):
         if key=='integration_test':lines.append('告警通道接入测试，不代表资讯服务发生故障。')
         if number('pending') is not None:lines.append('待处理：'+str(number('pending'))+' 条')
         if number('retrying') is not None:lines.append('等待重试：'+str(number('retrying'))+' 条')
+        if number('archived') is not None:lines.append('失败归档：'+str(number('archived'))+' 条')
         if number('oldestAgeSeconds') is not None:lines.append('最早任务已等待约 '+str(number('oldestAgeSeconds')//60)+' 分钟')
         for field,label in [('lastActivityAt','最近任务活动'),('lastVerifiedAt','最近备份验证'),('finishedAt','任务结束')]:
             value=number(field)
