@@ -100,3 +100,13 @@ rewrite仅重写指定的已发布条目，保留GUID、原始发布时间与来
 ### 详情素材与摘要回退
 
 生成前主动读取详情页。ANN使用KonaBody容器，MANTAN使用article_text__wrap内的article__text段落与小标题（排除嵌入推荐），其他来源使用专用选择器或article/main标签。正文不足150字符或HTTP/解析失败时保留来源摘要，并在公开条目明确说明素材范围；不会把补充搜索视为读过原报道。缓存仅在article/event_listing状态下直接复用，feed_excerpt在下次处理或rewrite时重新尝试详情。已发布历史条目不会因解析规则更新自动变成读过全文，须成功重写后更新素材范围。
+
+
+### 配图与网站请求缓存
+
+- 每篇最多3张原报道图片引用：优先og:image封面，再从限定的正文容器提取图片，支持懒加载与实际大图链接。过滤Logo、跟踪像素、侧栏推荐和重复文件；保留网页已有alt/图注，不编造视觉内容。
+- description与content:encoded输出figure/img/figcaption，封面在摘要前，其余配图在摘要后、背景与解读前；同时输出Media RSS（http://search.yahoo.com/mrss/）的thumbnail、content、description和credit。订阅网站可优先读取media:thumbnail作列表封面，详情使用图文HTML或自行排版media:content。无图稿件保持纯文本。
+- 当前保存和输出原站图片URL，未下载、代理或托管图片文件；图片是否显示取决于原站外链策略与订阅端HTML处理。参考图片不改变原文素材范围标记；只拿到摘要的历史稿不会因补了图片就标为读过全文。GUID与原始pubDate保留。
+- 图片与正文复用同一次详情页下载。公开页缓存24小时，来源列表页缓存10分钟；过期缓存定期清理。同主机请求预留至少2秒间隔（采集和处理共享记录），失败页面也短期缓存。网站429默认暂停该主机15分钟、重复失败逐步延长并尊重Retry-After，其他站继续；403/404/405页面缓存失败1小时，其他错误5分钟。--force跳过列表缓存和源级到期判断，但不绕过主机429冷却。
+- 来源站错误记为source_HTTP_429等，模型调用错误保持AI_HTTP_429并记录inference阶段；status的website_requests列出主机状态，与provider_deferred_until分开，避免混淆。
+- 新稿在生成前存储图片；每次collect额外最多为2篇已发布稿补图，不调用模型。不带图片的成功检查7天内不反复抓，失败补图至少间隔1小时。可手动执行uv run python -m rss_pipeline.anime media --limit 3有限补图。

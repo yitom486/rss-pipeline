@@ -137,7 +137,7 @@ def test_one_broken_source_does_not_block_another(tmp_path, monkeypatch):
     with anime.connect(tmp_path / 'test.db') as db, httpx.Client(transport=httpx.MockTransport(handler)) as client:
         count, checks = anime.collect(db, client, sources, now, 30)
         assert count == 1
-        assert [c['status'] for c in checks] == ['HTTP_503', 'ok']
+        assert [c['status'] for c in checks] == ['source_HTTP_503', 'ok']
 
 
 def test_http_feed_conditional_requests_and_live_expiry(tmp_path, monkeypatch):

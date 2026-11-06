@@ -30,6 +30,7 @@ from . import anime_sources
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
+from . import anime_web, anime_media
 from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +38,7 @@ ATOM = '{http://www.w3.org/2005/Atom}'
 RSS1 = '{http://purl.org/rss/1.0/}'
 DC = '{http://purl.org/dc/elements/1.1/}'
 CONTENT = 'http://purl.org/rss/1.0/modules/content/'
+ET.register_namespace('media', anime_media.MEDIA)
 ET.register_namespace('content', CONTENT)
 DEFAULT_SOURCES = [
     {'name': 'Comic Natalie', 'url': 'https://natalie.mu/comic/feed/news', 'channel': 'anime'},
@@ -171,6 +173,10 @@ def public_get(client, url):
     raise ValueError('Too many redirects')
 
 
+def cached_get(db, client, url, ttl=86400, now=None):
+    return anime_web.get(db,client,url,public_get,ttl,now)
+
+
 def chinajoy_token(client):
     """Normal anonymous visitor flow used by the official website; memory only."""
     response = client.post('https://2020api.chinajoy.net/v2/login/guest')
@@ -234,7 +240,7 @@ def connect(path):
     migrations = {'language': "TEXT NOT NULL DEFAULT 'zh'", 'content_hash': 'TEXT',
                   'event_data': 'TEXT', 'publication_kind': "TEXT NOT NULL DEFAULT 'article'",
                   'revision': 'INTEGER NOT NULL DEFAULT 1', 'change_note': 'TEXT',
-                  'source_published_at': 'INTEGER', 'source_type': 'TEXT'}
+                  'source_published_at': 'INTEGER', 'source_type': 'TEXT', 'images': "TEXT NOT NULL DEFAULT '[]'", 'media_checked_at':'INTEGER NOT NULL DEFAULT 0'}
     for column, declaration in migrations.items():
         if column not in columns:
             db.execute(f'ALTER TABLE anime_articles ADD COLUMN {column} {declaration}')
@@ -244,6 +250,7 @@ def connect(path):
         id TEXT PRIMARY KEY, url TEXT NOT NULL, channel TEXT NOT NULL,
         published_at INTEGER NOT NULL, first_seen INTEGER NOT NULL,
         snapshot TEXT NOT NULL, archived_at INTEGER NOT NULL)''')
+    anime_web.schema(db)
     ai_schema(db)
     anime_editorial.schema(db)
     anime_research.schema(db)
@@ -341,6 +348,7 @@ def prune(db, now, retention):
     db.execute('DELETE FROM anime_editorial_reviews WHERE article_id NOT IN (SELECT id FROM anime_articles)')
     db.execute('DELETE FROM anime_article_research WHERE article_id NOT IN (SELECT id FROM anime_articles)')
     db.execute('DELETE FROM anime_lookup_cache WHERE expires_at<?', (now,))
+    db.execute('DELETE FROM anime_page_cache WHERE expires_at<?', (now,))
     db.commit()
     return count
 
@@ -462,7 +470,10 @@ def process(db, client, limit, now, channel='all', article_id=None):
                     parser.feed(data['data'].get('content') or '')
                     article = ''.join(parser.parts).strip()
                 else:
-                    raw = public_get(client, item['url'])
+                    raw = cached_get(db,client,item['url'])
+                    media=anime_media.extract(raw,item['url'],item['source'])
+                    db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=?',(json.dumps(media,ensure_ascii=False),int(time.time()),item['id']))
+                    db.commit()
                     parser = ArticleText(item['url'])
                     parser.feed(raw.decode('utf-8', errors='replace'))
                     # Only prefer a substantial explicit article/main, not site navigation.
@@ -470,15 +481,16 @@ def process(db, client, limit, now, channel='all', article_id=None):
                     article = anime_jp_sources.article_text(raw, item['source']) or article
                 if len(article) >= 150:
                     material, scope = article[:14000], 'article'
-            except (httpx.HTTPError, ValueError, OSError, KeyError, TypeError):
-                pass
+            except (httpx.HTTPError, ValueError, OSError, KeyError, TypeError) as exc:
+                error=str(exc) if isinstance(exc,anime_web.SourceUnavailable) else 'source_detail_unavailable'
+                print(json.dumps({'article':item['id'][:12],'stage':'source_detail','error':error}))
         if item['result'] is None:
             db.execute('UPDATE anime_articles SET material=?, input_scope=? WHERE id=?',
                        (material, scope, item['id']))
             db.commit()
         item['input_scope'] = scope
         try:
-            item['research'] = anime_research.gather(db, client, item, material, int(time.time()), public_get)
+            item['research'] = anime_research.gather(db, client, item, material, int(time.time()), lambda c,u: cached_get(db,c,u))
             if item['research'].get('status')=='rate_limited':
                 raise AIError(item['research']['error'],item['research'].get('retry_after'))
             result, usage, model = enrich(client, item, material, scope)
@@ -492,11 +504,29 @@ def process(db, client, limit, now, channel='all', article_id=None):
             db.execute('''UPDATE anime_articles SET attempts=attempts+1,last_error=?,
                           next_retry=? WHERE id=?''', (str(exc), retry, item['id']))
             counts['failed'] += 1
-            print(json.dumps({'article': item['id'][:12], 'error': str(exc)}))
+            print(json.dumps({'article': item['id'][:12], 'stage':'inference', 'error': str(exc)}))
         db.commit()
         if cooldown_until(db,int(time.time())):
             counts['deferred_until']=cooldown_until(db,int(time.time()))
             break
+    return counts
+
+
+def refresh_media(db,client,limit):
+    counts={'updated':0,'failed':0}
+    rows=db.execute("SELECT * FROM anime_articles WHERE result IS NOT NULL AND images='[]' AND media_checked_at<? ORDER BY published_at DESC LIMIT ?",(int(time.time())-7*86400,limit)).fetchall()
+    for row in rows:
+        try:
+            raw=cached_get(db,client,row['url'])
+            pictures=anime_media.extract(raw,row['url'],row['source'])
+            db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=?',(json.dumps(pictures,ensure_ascii=False),int(time.time()),row['id']))
+            db.commit()
+            counts['updated']+=bool(pictures)
+        except (ValueError,httpx.HTTPError,OSError):
+            counts['failed']+=1
+            # Keep retries bounded independently of the inference queue.
+            db.execute('UPDATE anime_articles SET media_checked_at=? WHERE id=?',(int(time.time())-7*86400+3600,row['id']))
+            db.commit()
     return counts
 
 
@@ -521,7 +551,17 @@ def body_html(row):
             parts.append('<p>资料提示：' + e(event['note']) + '</p>')
     def paragraphs(value):
         return ['<p>'+e(p.strip())+'</p>' for p in re.split(r'\n\s*\n',value) if p.strip()]
+    pictures=anime_media.images(row)
+    def picture(image):
+        caption=image.get('alt') or '原报道配图'
+        if re.search(r'\.(?:png|jpe?g|webp|gif)$',caption,re.I):caption='原报道配图'
+        return ('<figure><img src="'+e(image['url'],quote=True)+'" alt="'+e(image.get('alt',''),quote=True)
+                +'" loading="lazy" referrerpolicy="no-referrer" style="max-width:100%;height:auto" />'
+                +'<figcaption>'+e(caption)+' · 来源：<a href="'
+                +e(row['url'],quote=True)+'">'+e(row['source'])+'</a></figcaption></figure>')
+    if pictures:parts.append(picture(pictures[0]))
     parts += paragraphs(result['summary'])
+    parts.extend(picture(image) for image in pictures[1:])
     background = result.get('background','').strip()
     if background in ('来源未提供更多背景','来源未提供更多背景。'):
         background = ''
@@ -589,6 +629,12 @@ def render_feed(rows, channel, base, retention=30):
         guid.text = 'urn:sha256:' + row['id']
         add(item, 'pubDate', format_datetime(datetime.fromtimestamp(row['published_at'], timezone.utc)))
         add(item, 'category', row['channel'])
+        for index,image in enumerate(anime_media.images(row)):
+            if index==0:
+                ET.SubElement(item,'{'+anime_media.MEDIA+'}thumbnail',url=image['url'])
+            media=ET.SubElement(item,'{'+anime_media.MEDIA+'}content',url=image['url'],medium='image')
+            if image.get('alt'):add(media,'{'+anime_media.MEDIA+'}description',image['alt'])
+            add(media,'{'+anime_media.MEDIA+'}credit',row['source'])
         body = body_html(row)
         # Readers that only implement RSS description must also show the AI sections.
         add(item, 'description', body)
@@ -720,14 +766,14 @@ def collect(db, client, sources, now, retention, force=False):
                 items = chinajoy_candidates(client, source)
                 hydrate_chinajoy(client, items, now, retention)
             elif kind in ('yunmanzhan', 'gxdm', 'comiday'):
-                data = public_get(client, source['url'])
+                data = cached_get(db,client,source['url'],ttl=0 if force else 600,now=now)
                 items = getattr(anime_sources, kind)(data, source, now)
                 for page in anime_sources.next_pages(data, source):
-                    items.extend(getattr(anime_sources, kind)(public_get(client, page), {**source, 'url': page}, now))
+                    items.extend(getattr(anime_sources, kind)(cached_get(db,client,page,ttl=0 if force else 600,now=now), {**source, 'url': page}, now))
             elif kind in ('aniplex', 'animehack', 'mantan'):
-                items = getattr(anime_jp_sources, kind)(public_get(client, source['url']), source, now)
+                items = getattr(anime_jp_sources, kind)(cached_get(db,client,source['url'],ttl=0 if force else 600,now=now), source, now)
             elif kind == 'rss':
-                items = parse_feed(public_get(client, source['url']), source)
+                items = parse_feed(cached_get(db,client,source['url'],ttl=0 if force else 600,now=now), source)
             else:
                 raise ValueError('Unknown source kind')
             status = 'ok' if items else 'empty_feed'
@@ -736,7 +782,7 @@ def collect(db, client, sources, now, retention, force=False):
             added += ingest(db, items, now, retention)
             count = len(items)
         except (httpx.HTTPError, ValueError, ET.ParseError, OSError) as exc:
-            status = ('HTTP_' + str(exc.response.status_code) if isinstance(exc, httpx.HTTPStatusError)
+            status = (str(exc) if isinstance(exc,anime_web.SourceUnavailable) else 'HTTP_' + str(exc.response.status_code) if isinstance(exc, httpx.HTTPStatusError)
                       else type(exc).__name__)
             count = 0
         db.execute('INSERT OR REPLACE INTO anime_source_checks VALUES (?,?,?,?)',
@@ -748,7 +794,7 @@ def collect(db, client, sources, now, retention, force=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['collect', 'run', 'work', 'review', 'rewrite', 'publish', 'status', 'import-feed', 'serve'])
+    parser.add_argument('command', choices=['collect', 'run', 'work', 'media', 'review', 'rewrite', 'publish', 'status', 'import-feed', 'serve'])
     parser.add_argument('--env-file', type=Path, default=Path('/root/.config/anime-rss/env'))
     parser.add_argument('--db', type=Path, default=ROOT / 'anime.db')
     parser.add_argument('--output', type=Path, default=ROOT / 'reports/anime-rss/public')
@@ -796,6 +842,7 @@ def main():
                 print(json.dumps({'articles': [dict(r) for r in db.execute(
                     'SELECT channel,count(*) AS total,sum(result IS NOT NULL) AS processed FROM anime_articles GROUP BY channel')],
                     'provider_deferred_until': cooldown_until(db,now),
+                    'website_requests': [dict(r) for r in db.execute('SELECT host,blocked_until,last_status,failures FROM anime_host_requests')],
                     'pending': [dict(r) for r in db.execute('''SELECT a.channel,count(*) AS total,min(a.published_at) AS oldest,max(a.published_at) AS newest
                         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
                         WHERE a.result IS NULL AND (a.channel!='anime' OR (r.decision='publish' AND r.score>=?)) GROUP BY a.channel''', (anime_editorial.MIN_SCORE,))],
@@ -809,6 +856,9 @@ def main():
                     parser.error('Unknown source channel')
                 sources = [s for s in sources if args.collect_channel == 'all' or s['channel'] == args.collect_channel]
                 report['added'], report['sources'] = collect(db, client, sources, now, retention, args.force)
+                report['media']=refresh_media(db,client,2)
+            if args.command == 'media':
+                report['media']=refresh_media(db,client,args.limit)
             if args.command == 'import-feed':
                 if not args.file:
                     parser.error('--file is required for import-feed')
