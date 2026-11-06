@@ -798,7 +798,7 @@ def main():
                     'provider_deferred_until': cooldown_until(db,now),
                     'pending': [dict(r) for r in db.execute('''SELECT a.channel,count(*) AS total,min(a.published_at) AS oldest,max(a.published_at) AS newest
                         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
-                        WHERE a.result IS NULL AND (a.channel!='anime' OR (r.decision='publish' AND r.score>=65)) GROUP BY a.channel''')],
+                        WHERE a.result IS NULL AND (a.channel!='anime' OR (r.decision='publish' AND r.score>=?)) GROUP BY a.channel''', (anime_editorial.MIN_SCORE,))],
                     'sources': [dict(r) for r in db.execute('SELECT * FROM anime_source_checks')],
                     'editorial': [dict(r) for r in db.execute('SELECT decision,count(*) AS total FROM anime_editorial_reviews GROUP BY decision')]}, ensure_ascii=False))
                 return

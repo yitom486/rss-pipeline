@@ -185,3 +185,42 @@ def test_editorial_batch_includes_older_official_source(tmp_path, monkeypatch):
             return transport_result({'decisions': [decision(r['id'],'skip',40) for r in candidates]})
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             assert anime_editorial.review(db,client,now,2)['reviewed'] == 2
+
+
+def test_broader_policy_rechecks_recent_skips_but_preserves_duplicates_and_cache(tmp_path,monkeypatch):
+    monkeypatch.setenv('OPENCODE_API_KEY','test-only')
+    now=int(time.time())
+    with anime.connect(tmp_path/'broader.db') as db:
+        rows=seed(db,now,4)
+        for row in rows:
+            db.execute("INSERT INTO anime_editorial_reviews(article_id,decision,score,reason,reviewed_at) VALUES (?,'skip',45,'旧规则跳过',?)",(row['id'],now))
+        db.execute('UPDATE anime_editorial_reviews SET duplicate_of=? WHERE article_id=?',(rows[3]['id'],rows[1]['id']))
+        db.execute('UPDATE anime_articles SET published_at=? WHERE id=?',(now-2*86400,rows[2]['id']))
+        db.execute('UPDATE anime_editorial_reviews SET policy_version=? WHERE article_id=?',(anime_editorial.POLICY_VERSION,rows[3]['id']))
+        db.commit()
+        calls=[]
+        def handler(req):
+            payload=json.loads(json.loads(req.content)['input'])
+            assert [r['id'] for r in payload['candidates']]==[rows[0]['id']]
+            calls.append(1)
+            result=decision(rows[0]['id'],score=60)
+            result.update(category='promotion',reason='主题咖啡店新增绘图、明确举办时间和地点，可作轻资讯')
+            return transport_result({'decisions':[result]})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            assert anime_editorial.review(db,client,now)['approved']==1
+            assert anime_editorial.review(db,client,now)['reviewed']==0
+        assert len(calls)==1
+        assert [r['id'] for r in anime.generation_queue(db,6,now)]==[rows[0]['id']]
+        row=db.execute('SELECT policy_version FROM anime_editorial_reviews WHERE article_id=?',(rows[0]['id'],)).fetchone()
+        assert row[0]==anime_editorial.POLICY_VERSION
+
+
+def test_policy_migration_preserves_existing_review(tmp_path):
+    with anime.connect(tmp_path/'migration.db') as db:
+        row,=seed(db,int(time.time()),1)
+        db.execute('ALTER TABLE anime_editorial_reviews DROP COLUMN policy_version')
+        db.execute("INSERT INTO anime_editorial_reviews(article_id,decision,reviewed_at) VALUES (?,'skip',0)",(row['id'],))
+        anime_editorial.schema(db)
+        anime_editorial.schema(db)
+        review=db.execute('SELECT * FROM anime_editorial_reviews').fetchone()
+        assert review['decision']=='skip' and review['policy_version']==1
