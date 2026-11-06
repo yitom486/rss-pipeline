@@ -301,3 +301,11 @@
 - uv run pytest -q：187 passed，新增WAL备份恢复、失败备份保留旧文件、15天清理、状态分类、接口认证只读、监测去重/恢复、Webhook失败重试及凭据不入日志、worker失败/部分失败、上游接管积压计时等行为验证。
 - 公网验收：未认证ops401，认证ops200/retentionDays15/push，最新批次状态200：published4、retry_pending4、held2、skipped2；备份verified存在、RSS200并显示保留最近15天，数据库过期资讯剩余0。当前监测识别4条重试任务并产生processing_failures告警，未声称业务全部无错误。
 - 已安装并启用backup/monitor定时器，process定时器继续运行，collect定时器继续停用。备份当前本机保存，异机复制与外部主动告警目的地未配置。
+
+
+## 可选Slack告警适配与主流程隔离（2026-11-06）
+
+- 用户提供工作区与目标频道，但尚未提供实际Incoming Webhook；没有把工作区页面当发送接口，没有声称已联通Slack。后续用户要求保证资讯主流程、减少配置步骤，通知保持可选，未启用外部发送。
+- 增加Slack原生text/blocks格式、HTTP200+ok确认、告警/恢复去重与失败重试，保留原通用Webhook。避免把旧通用Bearer令牌发送给Slack，不发送从未通知过的历史告警恢复，URL/响应内容不入日志。
+- 提供交互隐藏输入configure-slack及显式notify-test命令；修改私有env采用原子写入0600，模型/ingest密钥保留，未使用真实Slack凭据测试。文档说明频道绑定发生在创建Webhook时，不由消息字段覆盖。
+- uv run pytest -q：198 passed，包含Slack消息格式、错误响应不误报成功、失败重试、恢复通知、无效工作区拒绝、私有配置保持凭据与不泄密等回归。主流程接收/状态/图片/15天保留原测试继续通过。

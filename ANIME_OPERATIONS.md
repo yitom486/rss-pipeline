@@ -58,3 +58,25 @@ systemctl list-timers 'anime-rss-*'
 ## 不变的对接
 
 推送入口、原令牌、模型及high设置、三个订阅地址保持。采集端应只提交最近15天的原稿，过期输入返回422；同一批次仍可幂等重试，但超过15天的回执不再查询。正文图片仍保存URL引用，支持SVG，不包含图片文件备份。
+
+
+## 可选Slack通知适配
+
+Slack通知不参与ingest入库、模型处理或RSS发布，未配置时只保留本机监测与查询，不阻塞资讯主流程。工作区网址不是发送接口，Incoming Webhook必须在Slack应用中绑定目标频道。
+
+适配支持ANIME_ALERT_PROVIDER=slack，或按hooks.slack.com/services/地址自动识别；发送Slack原生text和plain_text blocks，只有HTTP200且正文ok才确认成功。告警和恢复通知去重、失败下一轮重试，不发送在配置通知前就已结束的旧告警恢复消息，不自动@频道。Webhook URL不进入日志或公开状态接口。
+
+如以后需要启用，在接收机交互终端运行隐藏输入配置命令（不要把Webhook贴进聊天或命令参数）：
+
+```bash
+cd /root/rss-pipeline
+uv run python -m rss_pipeline.anime_ops configure-slack
+```
+
+复制Incoming Webhook到隐藏输入提示即可。配置写入私有env（0600），保持模型及接收令牌，移除旧通用Webhook的Bearer头配置；不自动发送消息。下次监测会加载新配置。可选执行以下命令发送一条明确标记的联通测试：
+
+```bash
+uv run python -m rss_pipeline.anime_ops notify-test
+```
+
+频道在Slack创建Webhook时选定，无法通过消息payload覆盖。通用Webhook格式继续兼容原实现。本次未配置实际Slack Webhook，也未向任何频道或私信发送消息。

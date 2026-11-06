@@ -14,6 +14,7 @@ import tempfile
 import time
 
 import httpx
+from . import anime_alerts
 
 DEFAULT_BACKUPS=Path('/root/.config/anime-rss/backups/daily')
 
@@ -119,7 +120,10 @@ def metrics(db,now):
         'worker':dict(worker) if worker else None,
         'backup':dict(backup) if backup else None,'backupRun':dict(backup_run) if backup_run else None,
         'monitor':dict(monitor) if monitor else None,'activeAlerts':alerts,
-        'notifications':{'webhookConfigured':bool(os.environ.get('ANIME_ALERT_WEBHOOK'))}}
+        'notifications':{'webhookConfigured':bool(os.environ.get('ANIME_ALERT_WEBHOOK')),
+                         'provider':os.environ.get('ANIME_ALERT_PROVIDER','auto'),
+                         'workspace':os.environ.get('ANIME_ALERT_WORKSPACE',''),
+                         'channelLabel':os.environ.get('ANIME_ALERT_CHANNEL','')}}
 
 
 def evaluate(snapshot,now,observed_since):
@@ -169,32 +173,14 @@ def monitor(db,now,client=None):
             print(json.dumps({'service':'anime-rss','monitor':data},ensure_ascii=False))
             db.execute('UPDATE anime_ops_alerts SET last_logged_at=? WHERE key=?',(now,alert['key']))
             events.append(data)
-        if alert['key'] in changed or (active and (not alert['last_notified_at'] or now-alert['last_notified_at']>=21600)) or (not active and alert['last_notified_at']<alert['resolved_at']):
+        if (active and (alert['key'] in changed or not alert['last_notified_at'] or now-alert['last_notified_at']>=21600)) or (not active and alert['last_notified_at']>0 and alert['last_notified_at']<alert['resolved_at']):
             outgoing.append(data)
     delivery='not_configured'
-    webhook=os.environ.get('ANIME_ALERT_WEBHOOK','')
-    if webhook:
-        delivery='idle'
-        if outgoing:
-            try:
-                from .material import _public_url
-                if not webhook.startswith('https://'):raise ValueError('HTTPS required')
-                _public_url(webhook)
-                headers={}
-                if os.environ.get('ANIME_ALERT_WEBHOOK_TOKEN'):
-                    headers['Authorization']='Bearer '+os.environ['ANIME_ALERT_WEBHOOK_TOKEN']
-                if client is None:
-                    with httpx.Client(timeout=10,follow_redirects=False) as sender:
-                        response=sender.post(webhook,json={'service':'anime-rss','events':outgoing},headers=headers)
-                else:response=client.post(webhook,json={'service':'anime-rss','events':outgoing},headers=headers)
-                response.raise_for_status()
-                if response.is_redirect:raise ValueError('Redirect not accepted')
-                delivery='sent'
-                for event in outgoing:
-                    db.execute('UPDATE anime_ops_alerts SET last_notified_at=? WHERE key=?',(now,event['key']))
-            except (httpx.HTTPError,ValueError,OSError):
-                delivery='failed'
-                print(json.dumps({'service':'anime-rss','error':'alert_delivery_failed'}))
+    if os.environ.get('ANIME_ALERT_WEBHOOK'):
+        delivery=anime_alerts.deliver(outgoing,client) if outgoing else 'idle'
+        if delivery=='sent':
+            for event in outgoing:
+                db.execute('UPDATE anime_ops_alerts SET last_notified_at=? WHERE key=?',(now,event['key']))
     db.execute('INSERT OR REPLACE INTO anime_ops_monitor VALUES (1,?,?,?)',(since,now,delivery))
     db.commit()
     return {'events':events,'active':len(problems),'delivery':delivery,'checkedAt':now}
@@ -241,7 +227,7 @@ def backup(db,directory,now,retention=15):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['backup','verify-backup','monitor'])
+    parser.add_argument('command',choices=['backup','verify-backup','monitor','configure-slack','notify-test'])
     parser.add_argument('--db',type=Path,default=Path('/root/rss-pipeline/anime.db'))
     parser.add_argument('--env-file',type=Path,default=Path('/root/.config/anime-rss/env'))
     parser.add_argument('--backup-dir',type=Path,default=DEFAULT_BACKUPS)
@@ -249,6 +235,16 @@ def main():
     args=parser.parse_args()
     from .anime import connect,load_env
     load_env(args.env_file)
+    if args.command=='configure-slack':
+        try:anime_alerts.prompt_configure(args.env_file)
+        except (ValueError,EOFError):
+            print(json.dumps({'error':'invalid_slack_webhook_or_missing_input'}));raise SystemExit(2) from None
+        return
+    if args.command=='notify-test':
+        status=anime_alerts.deliver([{'event':'test','key':'integration_test','severity':'info','detail':{}}])
+        print(json.dumps({'delivery':status}))
+        if status!='sent':raise SystemExit(1)
+        return
     if args.command=='verify-backup':
         if not args.file:parser.error('--file is required')
         print(json.dumps(verify_backup(args.file)));return
