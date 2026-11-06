@@ -221,3 +221,58 @@ def test_permission_cancellation_resumes_same_session_once_with_existing_evidenc
 def test_reader_cleanup_preserves_paragraphs_without_duplicate_translated_aliases():
     text='《乌龙派出所》（乌龙派出所）公布新作。'+r'\n\n'+'《其他作品》（作者说明）'
     assert anime.clean_reader_text(text)=='《乌龙派出所》公布新作。\n\n《其他作品》（作者说明）'
+
+
+PARALLEL_FAKE=FAKE.replace('sessions={};count=0;pending=None',
+    'sessions={};count=0;pending=None;cohort={};waiting={}')
+PARALLEL_FAKE=PARALLEL_FAKE.replace("if mode=='429':",'''if mode=='parallel':
+   cohort[s]=(i,data)
+   if len(cohort)==3:
+    pieces={sid:json.dumps({'value':value['value'],'session':sid}) for sid,(rid,value) in cohort.items()}
+    for sid in reversed(list(cohort)):
+     text=pieces[sid];update(sid,{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text[:len(text)//2]}})
+    for sid,(rid,value) in cohort.items():
+     text=pieces[sid];update(sid,{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text[len(text)//2:]}})
+     result(rid,{'stopReason':'end_turn'})
+    cohort.clear()
+  elif mode=='wait_for_cancel':waiting[s]=i
+  elif mode=='429':''')
+PARALLEL_FAKE=PARALLEL_FAKE.replace("elif method=='session/cancel':",'''elif method=='session/cancel' and p['sessionId'] in waiting:
+  result(waiting.pop(p['sessionId']),{'stopReason':'cancelled'})
+ elif method=='session/cancel':''')
+
+
+def test_one_native_process_multiplexes_three_interleaved_sessions(tmp_path,monkeypatch):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch);(tmp_path/'fake.py').write_text(PARALLEL_FAKE)
+        try:
+            results=await asyncio.wait_for(asyncio.gather(*(acp.generate(generate_request(mode='parallel',value=str(i))) for i in range(3))),10)
+            assert [r[0]['value'] for r in results]==['0','1','2']
+            assert len({r[1]['session_id'] for r in results})==3 and acp.sessions=={}
+            calls=[json.loads(x) for x in log.read_text().splitlines()]
+            assert sum(x['method']=='initialize' for x in calls)==1
+            assert sum(x['method']=='session/delete' for x in calls)==3
+        finally:await acp.close()
+    asyncio.run(run())
+
+
+def test_cancel_one_session_does_not_cancel_other_session(tmp_path,monkeypatch):
+    async def run():
+        acp,log=client(tmp_path,monkeypatch);(tmp_path/'fake.py').write_text(PARALLEL_FAKE)
+        task=asyncio.create_task(acp.generate(generate_request(mode='wait_for_cancel')))
+        try:
+            for _ in range(300):
+                if acp.sessions and any(s.get('future') for s in acp.sessions.values()):break
+                await asyncio.sleep(.01)
+            sid=next(iter(acp.sessions));pid=acp.process.pid
+            result,_,_=await acp.generate(generate_request(value='unaffected'))
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):await task
+            assert result['value']=='unaffected' and result['session']!=sid
+            assert acp.process.pid==pid and not acp.sessions
+            cancels=[json.loads(x)['sessionId'] for x in log.read_text().splitlines() if json.loads(x)['method']=='session/cancel']
+            assert cancels==[sid]
+        finally:
+            if not task.done():task.cancel()
+            await acp.close()
+    asyncio.run(run())

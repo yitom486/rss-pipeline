@@ -9,6 +9,7 @@ NotifyAccess=all
 WorkingDirectory=/root/rss-pipeline
 Environment=PATH=/root/.local/bin:/root/.bun/bin:/usr/local/bin:/usr/bin:/bin
 Environment=ANIME_ACP_RUNTIME=/run/anime-rss-acp/native
+Environment=ANIME_CONCURRENCY=3
 ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime_acp --socket /run/anime-rss-acp/acp.sock
 RuntimeDirectory=anime-rss-acp
 RuntimeDirectoryMode=0700

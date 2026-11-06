@@ -5,7 +5,8 @@ Run with uv run python -m rss_pipeline.anime --help.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import hashlib
 import html
@@ -487,13 +488,15 @@ def research_get(db,client,url,item):
     return cached_get(db,client,url)
 
 
-def process(db, client, limit, now, channel='all', article_id=None):
+def process(db, client, limit, now, channel='all', article_id=None, *, pending_id=None):
     blocked=cooldown_until(db,now)
     if blocked:
         return {'processed':0,'failed':0,'deferred_until':blocked}
     rows=generation_queue(db,limit,now,channel)
     if article_id:
         rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NOT NULL', (article_id,)).fetchall()
+    elif pending_id:
+        rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NULL', (pending_id,)).fetchall()
     counts = {'processed': 0, 'failed': 0}
     cms_token = None
     for row in rows:
@@ -571,6 +574,40 @@ def process(db, client, limit, now, channel='all', article_id=None):
             counts['deferred_until']=cooldown_until(db,int(time.time()))
             break
     return counts
+
+
+def process_parallel(db,limit,now,channel='all',workers=3):
+    """One flock-protected scheduler assigns each distinct article once per batch.
+
+    Each lane owns its DB connection and HTTP pool. Only short writes hold SQLite
+    locks; no database transaction spans inference or web research. Uncommitted
+    articles remain pending after a crash, so no expiring task lease is needed.
+    """
+    blocked=cooldown_until(db,now)
+    if blocked:return {'processed':0,'failed':0,'deferred_until':blocked}
+    rows=generation_queue(db,limit,now,channel)
+    report={'processed':0,'failed':0}
+    if not rows:return report
+    path=Path(db.execute('PRAGMA database_list').fetchone()['file'])
+    if not str(path) or str(path)=='.':raise ValueError('Parallel processing requires a file database')
+    def execute(identity):
+        with closing(connect(path)) as task_db,httpx.Client(
+            headers={'User-Agent':'anime-rss/0.1 (+RSS aggregation)'},
+            timeout=httpx.Timeout(25,connect=8),follow_redirects=False) as task_client:
+            try:return process(task_db,task_client,1,int(time.time()),channel,pending_id=identity)
+            except Exception:
+                task_db.rollback()
+                task_db.execute('''UPDATE anime_articles SET last_error='AI_worker_error',next_retry=?
+                    WHERE id=? AND result IS NULL''',(int(time.time())+300,identity));task_db.commit()
+                print(json.dumps({'stage':'parallel_worker','article':identity[:12],'error':'AI_worker_error'}))
+                return {'processed':0,'failed':1}
+    with ThreadPoolExecutor(max_workers=max(1,min(3,workers)),thread_name_prefix='anime-editor') as pool:
+        futures=[pool.submit(execute,row['id']) for row in rows]
+        for future in as_completed(futures):
+            result=future.result()
+            for key in ('processed','failed'):report[key]+=result.get(key,0)
+            if result.get('deferred_until'):report['deferred_until']=max(report.get('deferred_until',0),result['deferred_until'])
+    return report
 
 
 def refresh_media(db,client,limit):
@@ -1003,14 +1040,18 @@ def main():
                         parser.error('--file is required for import-feed')
                     source = {'name': args.source_name, 'channel': args.channel, 'url': base + '/'}
                     report['added'] = ingest(db, parse_feed(args.file.read_bytes(), source), now, retention)
-                if args.command=='work':
+                parallel=args.command=='work' and os.environ.get('ANIME_INTAKE_MODE')=='push'
+                if parallel:
+                    report.update(process_parallel(db,args.limit,int(time.time()),args.process_channel,
+                        int(os.environ.get('ANIME_CONCURRENCY','3'))))
+                elif args.command=='work':
                     first=process(db,client,min(1,args.limit),int(time.time()),args.process_channel)
                     report.update(first)
                 if (args.command in ('run', 'work', 'review') and args.process_channel in ('all', 'anime')
                         and os.environ.get('ANIME_INTAKE_MODE')!='push'
                         and (args.command!='work' or report.get('processed',0)+report.get('failed',0)<args.limit)):
                     report['editorial'] = anime_editorial.review(db, client, now, args.review_limit)
-                if args.command in ('run','work'):
+                if args.command in ('run','work') and not parallel:
                     remaining=args.limit-(report.get('processed',0)+report.get('failed',0))
                     result=process(db,client,remaining,int(time.time()),args.process_channel)
                     for key,value in result.items():

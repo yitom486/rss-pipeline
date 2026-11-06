@@ -1,5 +1,5 @@
 [Unit]
-Description=Resume anime editorial queue after each processing pass
+Description=Resume upstream article processing after each pass
 
 [Timer]
 OnBootSec=1min

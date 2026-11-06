@@ -114,10 +114,18 @@ class ACPProcess:
         self.model=model or os.environ.get('ANIME_MODEL','deepseek-v4.1-flash')
         self.binary=binary or [os.environ.get('ANIME_ACP_BINARY',BINARY),'--log-level','none','acp']
         self.process=None;self.pending={};self.counter=0;self.reader=None;self.stderr_reader=None
-        self.active=None;self.version=None;self.started_at=None
+        self.sessions={};self.version=None;self.started_at=None
+        self.start_lock=asyncio.Lock();self.send_lock=asyncio.Lock()
 
     async def start(self):
-        if self.process and self.process.returncode is None:return
+        async with self.start_lock:
+            await self._start()
+
+    async def _start(self):
+        if self.process:
+            if self.process.returncode is None and self.reader and not self.reader.done():return
+            if self.sessions:raise AIError('AI_ACP_connection_lost')
+            await self.close()
         self.process=await asyncio.create_subprocess_exec(*self.binary,cwd=self.workspace,env=self.env,
             stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,
             limit=MAX_FRAME,start_new_session=True)
@@ -140,24 +148,27 @@ class ACPProcess:
 
     async def send(self,message):
         if not self.process or self.process.returncode is not None:raise AIError('AI_ACP_process_unavailable')
-        self.process.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode())
-        await self.process.stdin.drain()
+        async with self.send_lock:
+            self.process.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode())
+            await self.process.stdin.drain()
 
     async def rpc(self,method,params,timeout=60):
         if self.reader and self.reader.done():raise AIError('AI_ACP_connection_lost')
         self.counter+=1;identity=self.counter
         future=asyncio.get_running_loop().create_future();self.pending[identity]=future
-        if method=='session/prompt' and self.active is not None:self.active['future']=future
+        active=self.sessions.get(params.get('sessionId'))
+        if method=='session/prompt' and active is not None:active['future']=future
         try:
             await self.send({'jsonrpc':'2.0','id':identity,'method':method,'params':params})
             return await asyncio.wait_for(asyncio.shield(future),timeout)
         except asyncio.TimeoutError:raise AIError('AI_ACP_timeout') from None
+        except OSError:raise AIError('AI_ACP_connection_lost') from None
         finally:
             self.pending.pop(identity,None)
             if not future.done():future.cancel()
 
     async def permission(self,params):
-        active=self.active
+        active=self.sessions.get(params.get('sessionId'))
         call=params.get('toolCall',{});raw=call.get('rawInput',{})
         if isinstance(raw,str):
             with suppress(ValueError):raw=json.loads(raw)
@@ -185,7 +196,7 @@ class ACPProcess:
         return {'outcome':{'outcome':'selected','optionId':option['optionId']}} if option else {'outcome':{'outcome':'cancelled'}}
 
     async def update(self,params):
-        active=self.active
+        active=self.sessions.get(params.get('sessionId'))
         if not active or params.get('sessionId')!=active['id']:return
         update=params.get('update',{});kind=update.get('sessionUpdate')
         if kind=='agent_message_chunk':
@@ -203,7 +214,7 @@ class ACPProcess:
             error=classify(retry.get('error',{}))
             if str(error) in ('AI_HTTP_429','AI_quota_exhausted'):
                 await self.send({'jsonrpc':'2.0','method':'session/cancel','params':{'sessionId':active['id']}})
-                active['future'].set_exception(error)
+                if not active['future'].done():active['future'].set_exception(error)
 
     async def read_loop(self):
         try:
@@ -252,7 +263,7 @@ class ACPProcess:
         active={'id':sid,'text':'','tools':{},'denied':0,'fetches':0,'searches':0,'allowed_urls':set(),
                 'allow_tools':request.get('key','').startswith('ses_anime_') and not request.get('key','').startswith(('ses_anime_research_','ses_anime_review_')),
                 'source_url':request.get('payload',{}).get('url')}
-        self.active=active
+        self.sessions[sid]=active
         try:
             options={o['id']:o for o in created.get('configOptions',[])}
             model='opencode-go/'+self.model
@@ -293,9 +304,11 @@ class ACPProcess:
             with suppress(Exception):await self.send({'jsonrpc':'2.0','method':'session/cancel','params':{'sessionId':sid}})
             raise
         finally:
-            self.active=None
             try:await self.rpc('session/delete',{'sessionId':sid},20)
-            except Exception:await self.close()
+            except Exception:
+                # Do not kill other articles because one session cleanup failed.
+                print(json.dumps({'component':'anime-acp','event':'session_cleanup_deferred','session_id':sid}),flush=True)
+            finally:self.sessions.pop(sid,None)
 
     async def close(self):
         if self.process and self.process.returncode is None:
@@ -334,8 +347,10 @@ def request_json(instructions,payload,key,max_output_tokens):
 
 
 async def serve(path,acp):
-    lock=asyncio.Lock()
+    concurrency=max(1,min(3,int(os.environ.get('ANIME_CONCURRENCY','3'))))
+    slots=asyncio.Semaphore(concurrency);handlers=set()
     async def handle(reader,writer):
+        handlers.add(asyncio.current_task())
         task=None;disconnected=None
         try:
             line=await asyncio.wait_for(reader.readline(),15)
@@ -343,10 +358,11 @@ async def serve(path,acp):
             request=json.loads(line)
             if request.get('op')=='health':
                 response={'ok':True,'version':acp.version,'pid':acp.process.pid if acp.process else None,
-                          'started_at':acp.started_at,'model':'opencode-go/'+acp.model,'effort':'high'}
+                          'started_at':acp.started_at,'model':'opencode-go/'+acp.model,'effort':'high',
+                          'concurrency':concurrency,'activeSessions':len(acp.sessions)}
             else:
                 async def execute():
-                    async with lock:return await acp.generate(request)
+                    async with slots:return await acp.generate(request)
                 task=asyncio.create_task(execute())
                 disconnected=asyncio.create_task(reader.read(1))
                 done,_=await asyncio.wait((task,disconnected),return_when=asyncio.FIRST_COMPLETED)
@@ -373,6 +389,7 @@ async def serve(path,acp):
             response={'ok':False,'error':'AI_ACP_broker_error'}
         finally:
             if disconnected:disconnected.cancel()
+            handlers.discard(asyncio.current_task())
         try:
             writer.write(json.dumps(response,ensure_ascii=False).encode()+b'\n');await writer.drain()
         except (OSError,ConnectionError):pass
@@ -391,6 +408,8 @@ async def serve(path,acp):
     try:
         async with server:await server.serve_forever()
     finally:
+        for handler in list(handlers):handler.cancel()
+        await asyncio.gather(*list(handlers),return_exceptions=True)
         await acp.close();path.unlink(missing_ok=True)
 
 
