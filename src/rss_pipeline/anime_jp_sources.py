@@ -97,6 +97,8 @@ def article_text(data, source_name):
     selectors = {
         'Aniplex 官方': [('div', 'p-news-single__text')],
         'Anime Hack': [('div', 'newsDetailBox')],
+        'Anime News Network': [('div', 'KonaBody')],
+        'MANTANWEB 动画': [('div', 'article_text__wrap')],
     }
     if source_name not in selectors:
         return ''
@@ -104,5 +106,9 @@ def article_text(data, source_name):
     for tag, cls in selectors[source_name]:
         nodes = root.find(tag, cls)
         if nodes:
+            if source_name=='MANTANWEB 动画':
+                nodes=[n for body in nodes for n in body.find()
+                       if (n.tag=='p' and 'article__text' in n.attrs.get('class','').split())
+                       or (n.tag=='h2' and 'article__nakamidashi' in n.attrs.get('class','').split())]
             return '\n\n'.join(n.text() for n in nodes)[:14000]
     return ''

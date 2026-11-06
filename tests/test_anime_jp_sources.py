@@ -51,3 +51,16 @@ def test_publisher_and_media_body_extractors():
     assert anime_jp_sources.article_text('<div class="p-news-single__text"><p>公式の新情報</p></div>', 'Aniplex 官方') == '公式の新情報'
     assert anime_jp_sources.article_text('<div class="newsDetailBox"><p>媒体の記事</p></div>', 'Anime Hack') == '媒体の記事'
     assert anime_jp_sources.article_text('<div>他のページ</div>', 'Unknown') == ''
+
+
+def test_detail_pages_with_site_specific_body_containers():
+    for source,cls in [('Anime News Network','KonaBody'),('MANTANWEB 动画','article_text__wrap')]:
+        markup=f'<div>导航推荐</div><div class="{cls}"><p class="article__text">制作决定已公布。</p><p class="advert">广告推荐</p><script>广告脚本</script><p class="article__text">公布配音阵容。</p></div><div>其他新闻</div>'
+        body=anime_jp_sources.article_text(markup,source)
+        assert '制作决定已公布' in body and '公布配音阵容' in body
+        assert '导航推荐' not in body and '其他新闻' not in body and '广告脚本' not in body
+
+
+def test_mantan_body_excludes_embedded_recommendations():
+    body=anime_jp_sources.article_text('<div class="article_text__wrap"><p class="article__text">真实报道</p><p class="hebirote__title">广告推荐</p></div>','MANTANWEB 动画')
+    assert body=='真实报道'

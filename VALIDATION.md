@@ -243,3 +243,11 @@
 - 真实：work --limit 1成功生成上述新稿（processed=1、failed=0），随后同轮旧版运行实例额外选稿返回AI_HTTP_429，未声称接口已无限额。新版本达到处理名额后不额外审核。公网anime.xml HTTP200、34篇，首项《忍者学校》动画公布试播影片、图像与歌曲，pubDate=2026-11-06 01:00:00 UTC。摘要、背景与解读均在，正文无模型/供应商身份标签。
 - 已备份SQLite至私有配置目录，安装并启用anime-rss-collect.timer与anime-rss-process.timer；HTTP只读服务已重启。真实稿件正文经过格式与引用规则校验，不等于全部事实与译名均经过人工审校。
 - 拆分后02:45 UTC定时采集8秒左右完成并新增1条候选；处理服务02:45:28同时运行。5个日本来源成功，Comic Natalie仍HTTP405，属于已知取源失败，未计为成功。
+
+
+## 动漫详情正文提取修复（2026-11-06）
+
+- 实际数据库39篇已发布动漫稿：ANN11篇、MANTAN6篇为feed_excerpt，AnimeHack9篇、Anime!Anime!13篇为article。此前错误原因未单独记录，不能把所有历史失败都归为同一HTTP状态。
+- 实测最新ANN、MANTAN和Anime!Anime!页面均正常下载，前两个站通用article/main正文提取均0字符，专用选择器此前缺失。新增ANN KonaBody与MANTAN正文段落提取，避免抓取广告推荐。ANN实页从0恢复2949字符；MANTAN实页正文容器可正常提取。
+- 修复摘要回退缓存被当作成功全文而永久复用的问题。已发布历史摘要不自动改标记、不宣称已完成重写，后续rewrite会重新抓取详情。
+- uv run pytest -q：146 passed，覆盖两个站的正文容器、广告排除和已缓存摘要再次尝试详情。

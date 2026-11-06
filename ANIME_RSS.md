@@ -95,3 +95,8 @@ rewrite仅重写指定的已发布条目，保留GUID、原始发布时间与来
 离线测试覆盖三种 feed 格式、日期与时区、过期清理、去重、AI 失败与退避、正文降级、RSS 转义、私网重定向拒绝、来源故障隔离、HTTP 条件请求和过期过滤、游客流程及频道调度。真实测试使用用户授权的 OpenCode Go 密钥和公开资讯，不发送 Telegram。
 
 [OpenCode v2 接口](https://dev.opencode.ai/v2/docs/console/harnesses) · [Go 模型与额度](https://dev.opencode.ai/v2/docs/console/go/)
+
+
+### 详情素材与摘要回退
+
+生成前主动读取详情页。ANN使用KonaBody容器，MANTAN使用article_text__wrap内的article__text段落与小标题（排除嵌入推荐），其他来源使用专用选择器或article/main标签。正文不足150字符或HTTP/解析失败时保留来源摘要，并在公开条目明确说明素材范围；不会把补充搜索视为读过原报道。缓存仅在article/event_listing状态下直接复用，feed_excerpt在下次处理或rewrite时重新尝试详情。已发布历史条目不会因解析规则更新自动变成读过全文，须成功重写后更新素材范围。

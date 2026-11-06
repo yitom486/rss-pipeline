@@ -282,3 +282,17 @@ def test_collection_can_run_while_processing_lock_is_held(tmp_path,monkeypatch,c
         monkeypatch.setattr(sys,'argv',['anime','collect',*common,'--sources',str(sources)])
         anime.main()
         assert json.loads(capsys.readouterr().out)['added']==0
+
+
+def test_cached_excerpt_is_retried_as_detail_instead_of_reused(tmp_path,monkeypatch):
+    now=int(time.time());seen=[]
+    with anime.connect(tmp_path/'detail-retry.db') as db:
+        anime.ingest(db,[candidate(now)],now,30);approve_pending(db,now)
+        db.execute("UPDATE anime_articles SET material=excerpt,input_scope='feed_excerpt'")
+        def fetch(*args):return ('<article>'+('真实报道正文。'*60)+'</article>').encode()
+        def enrich(client,item,material,scope):
+            seen.append((scope,material))
+            return {k:'正文' for k in anime.FIELDS},{},'test'
+        monkeypatch.setattr(anime,'public_get',fetch);monkeypatch.setattr(anime,'enrich',enrich)
+        with httpx.Client() as client:assert anime.process(db,client,1,now)['processed']==1
+        assert seen[0][0]=='article' and '真实报道正文' in seen[0][1]

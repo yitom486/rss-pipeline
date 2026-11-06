@@ -440,7 +440,8 @@ def process(db, client, limit, now, channel='all', article_id=None):
     for row in rows:
         item = dict(row)
         scope, material = 'feed_excerpt', item['excerpt']
-        if item['material']:
+        # An earlier excerpt fallback is not a successful detail-page cache.
+        if item['material'] and item['input_scope'] in ('article','event_listing'):
             scope, material = item['input_scope'], item['material']
         else:
             try:
