@@ -32,7 +32,7 @@ from . import anime_sources
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
-from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site, anime_retry, anime_rich, anime_names
+from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site, anime_retry, anime_rich, anime_names, anime_video
 from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,8 +40,10 @@ ATOM = '{http://www.w3.org/2005/Atom}'
 RSS1 = '{http://purl.org/rss/1.0/}'
 DC = '{http://purl.org/dc/elements/1.1/}'
 CONTENT = 'http://purl.org/rss/1.0/modules/content/'
+NEWS = 'urn:anime-rss:news:1'
 ET.register_namespace('media', anime_media.MEDIA)
 ET.register_namespace('content', CONTENT)
+ET.register_namespace('news',NEWS)
 DEFAULT_SOURCES = [
     {'name': 'Comic Natalie', 'url': 'https://natalie.mu/comic/feed/news', 'channel': 'anime'},
     {'name': 'Anime! Anime!', 'url': 'https://animeanime.jp/rss/index.rdf', 'channel': 'anime'},
@@ -245,7 +247,7 @@ def connect(path):
                   'revision': 'INTEGER NOT NULL DEFAULT 1', 'change_note': 'TEXT',
                   'source_published_at': 'INTEGER', 'source_type': 'TEXT', 'images': "TEXT NOT NULL DEFAULT '[]'", 'media_checked_at':'INTEGER NOT NULL DEFAULT 0',
                   'intake_mode':"TEXT NOT NULL DEFAULT 'local'", 'upstream_data':'TEXT','upstream_received_at':'INTEGER',
-                  'archived_at':'INTEGER'}
+                  'archived_at':'INTEGER','source_generation':'INTEGER NOT NULL DEFAULT 0'}
     for column, declaration in migrations.items():
         if column not in columns:
             db.execute(f'ALTER TABLE anime_articles ADD COLUMN {column} {declaration}')
@@ -388,6 +390,8 @@ def enrich(client, item, material, scope):
     payload['research'] = research
     image_candidates=anime_rich.candidates(item)
     payload['image_candidates']=image_candidates
+    video_candidates=anime_video.candidates(item)
+    payload['video_candidates']=video_candidates
     if item.get('upstream_data'):
         upstream=json.loads(item['upstream_data'])
         payload['upstream_hints']={'titleHintZh':upstream.get('titleHintZh'),'tags':upstream.get('tags',[])}
@@ -423,7 +427,7 @@ def enrich(client, item, material, scope):
         raise AIError('AI_unknown_research_reference')
     names,replacements,name_warnings=anime_names.resolve(choices,research)
     if os.environ.get('ANIME_RICH_REQUIRED')=='1' and 'body_blocks' not in result:raise AIError('AI_missing_article_body')
-    blocks=anime_rich.validate(result['body_blocks'],image_candidates) if 'body_blocks' in result else None
+    blocks=anime_rich.validate(result['body_blocks'],image_candidates,video_candidates) if 'body_blocks' in result else None
     result = {k: result[k].strip() for k in FIELDS}
     if blocks is not None:result['body_blocks']=blocks
     for translated,original in replacements:
@@ -543,9 +547,10 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
                 error=str(exc) if isinstance(exc,anime_web.SourceUnavailable) else 'source_detail_unavailable'
                 print(json.dumps({'article':item['id'][:12],'stage':'source_detail','error':error}))
         if item['result'] is None:
-            db.execute('UPDATE anime_articles SET material=?, input_scope=? WHERE id=?',
-                       (material, scope, item['id']))
+            changed=db.execute('UPDATE anime_articles SET material=?, input_scope=? WHERE id=? AND source_generation=?',
+                       (material, scope, item['id'],item.get('source_generation',0))).rowcount
             db.commit()
+            if not changed:counts['superseded']=counts.get('superseded',0)+1;continue
         item['input_scope'] = scope
         try:
             item['research'] = anime_research.gather(db, client, item, material, int(time.time()), lambda c,u: research_get(db,c,u,item))
@@ -555,15 +560,25 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
             if os.environ.get('ANIME_AI_BACKEND')=='acp' and item.get('research'):
                 db.execute('UPDATE anime_article_research SET bundle=? WHERE article_id=?',
                            (json.dumps(item['research'],ensure_ascii=False),item['id']))
-            db.execute('''UPDATE anime_articles SET result=?,model=?,usage=?,processed_at=?,
-                          material=?,input_scope=?,attempts=attempts+1,last_error=NULL WHERE id=?''',
-                       (json.dumps(result, ensure_ascii=False), model, json.dumps(usage), now, material, scope, item['id']))
+            changed=db.execute('''UPDATE anime_articles SET result=?,model=?,usage=?,processed_at=?,
+                          material=?,input_scope=?,attempts=attempts+1,last_error=NULL WHERE id=? AND source_generation=?''',
+                       (json.dumps(result, ensure_ascii=False), model, json.dumps(usage), now, material, scope, item['id'],item.get('source_generation',0))).rowcount
+            if not changed:
+                db.rollback()
+                db.execute('DELETE FROM anime_article_research WHERE article_id=?',(item['id'],));db.commit()
+                counts['superseded']=counts.get('superseded',0)+1;continue
             ready=db.execute('SELECT * FROM anime_articles WHERE id=?',(item['id'],)).fetchone()
             anime_site.enqueue(db,ready,int(time.time()),int(os.environ.get('ANIME_RETENTION_DAYS','15')))
             counts['processed'] += 1
         except AIError as exc:
             blocked=record_backoff(db,exc,int(time.time()))
-            record_processing_failure(db,item['id'],str(exc),now,blocked)
+            latest=db.execute('SELECT source_generation FROM anime_articles WHERE id=?',(item['id'],)).fetchone()
+            if not latest or latest[0]!=item.get('source_generation',0):
+                db.rollback()
+                db.execute('DELETE FROM anime_article_research WHERE article_id=?',(item['id'],));db.commit()
+                counts['superseded']=counts.get('superseded',0)+1;continue
+            if not record_processing_failure(db,item['id'],str(exc),now,blocked,item.get('source_generation',0)):
+                db.rollback();counts['superseded']=counts.get('superseded',0)+1;continue
             counts['failed'] += 1
             print(json.dumps({'article': item['id'][:12], 'stage':'inference', 'error': str(exc)}))
         db.commit()
@@ -578,15 +593,17 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
     return counts
 
 
-def record_processing_failure(db,identity,error,now,blocked=0):
-    row=db.execute('SELECT attempts,result FROM anime_articles WHERE id=?',(identity,)).fetchone()
-    if not row:return
+def record_processing_failure(db,identity,error,now,blocked=0,expected_generation=None):
+    row=db.execute('SELECT attempts,result,source_generation FROM anime_articles WHERE id=?',(identity,)).fetchone()
+    if not row or (expected_generation is not None and row['source_generation']!=expected_generation):return False
     attempt=row['attempts']+1
     exhausted=row['result'] is None and attempt>=anime_retry.MAX_ATTEMPTS
     retry=0 if exhausted else max(blocked,now+min(86400,300*2**min(row['attempts'],8)))
-    db.execute('UPDATE anime_articles SET attempts=?,last_error=?,next_retry=?,archived_at=? WHERE id=?',
-               (attempt,error,retry,now if exhausted else None,identity))
+    changed=db.execute('UPDATE anime_articles SET attempts=?,last_error=?,next_retry=?,archived_at=? WHERE id=? AND source_generation=?',
+               (attempt,error,retry,now if exhausted else None,identity,row['source_generation'])).rowcount
+    if not changed:return False
     anime_retry.record(db,'processing',identity,attempt,error,now)
+    return True
 
 
 def archive_exhausted(db,now):
@@ -668,10 +685,10 @@ def refresh_media(db,client,limit):
     return counts
 
 
-def body_html(row):
+def body_html(row,*,video_embeds=True):
     row = dict(row)
     result = json.loads(row['result'])
-    if result.get('body_blocks'):return anime_rich.render(row)[1]
+    if result.get('body_blocks'):return anime_rich.render(row,video_embeds=video_embeds)[1]
     e = html.escape
     parts = ['<h2>资讯摘要</h2>']
     if row.get('change_note'):
@@ -701,6 +718,7 @@ def body_html(row):
     if pictures:parts.append(picture(pictures[0]))
     parts += paragraphs(result['summary'])
     parts.extend(picture(image) for image in pictures[1:])
+    parts.extend(anime_video.render(video,embed=video_embeds)[1] for video in anime_video.candidates(row))
     background = result.get('background','').strip()
     if background in ('来源未提供更多背景','来源未提供更多背景。'):
         background = ''
@@ -766,6 +784,7 @@ def render_feed(rows, channel, base, retention=15):
         add(item, 'link', event.get('source_page') or row['url'])
         guid = ET.SubElement(item, 'guid', isPermaLink='false')
         guid.text = 'urn:sha256:' + row['id']
+        if dict(row).get('delivery_version') is not None:add(item,'{'+NEWS+'}version',row['delivery_version'])
         add(item, 'pubDate', format_datetime(datetime.fromtimestamp(row['published_at'], timezone.utc)))
         add(item, 'category', row['channel'])
         for index,image in enumerate(anime_media.images(row)):
@@ -810,8 +829,11 @@ def feed_rows(db, now, retention):
     for row in db.execute('''SELECT snapshot FROM anime_article_versions
         WHERE first_seen >= ? AND published_at >= ?''', (cutoff, cutoff)):
         old = json.loads(row['snapshot'])
-        if old.get('result'):
+        if old.get('result') and old['id'] not in {r['id'] for r in rows}:
             rows.append(old)
+    versions={r[0]:r[1] for r in db.execute('SELECT article_id,max(version) FROM anime_site_outbox GROUP BY article_id')}
+    for row in rows:
+        if row['id'] in versions:row['delivery_version']=versions[row['id']]
     return sorted(rows, key=lambda r: (r['published_at'], r['id']), reverse=True)
 
 

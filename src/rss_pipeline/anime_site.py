@@ -62,6 +62,9 @@ def article_payload(row):
     if pictures:parts.append(image(pictures[0]))
     parts.append(md_text(result['summary']))
     parts.extend(image(x) for x in pictures[1:])
+    from . import anime_video
+    videos=anime_video.candidates(row)
+    parts.extend(anime_video.render(video)[0] for video in videos)
     if result.get('background') or result.get('analysis'):
         parts.append('## 背景与解读')
         parts.extend(md_text(result[k]) for k in ('background','analysis') if result.get(k))
@@ -80,9 +83,9 @@ def article_payload(row):
         'title':row['title'] if row.get('language')=='zh' else result['title_zh'],
         'sourceUrl':source,'sourceName':row['source'],'publishedAt':iso(row['published_at']),
         'processedAt':iso(row['processed_at']),'coverUrl':pictures[0]['url'] if pictures else None,
-        'markdown':markdown,'html':anime.body_html(row),
+        'markdown':markdown,'html':anime.body_html(row,video_embeds=True),
         'images':[{'url':p['url'],'alt':p.get('alt',''),'role':'cover' if i==0 else 'inline'} for i,p in enumerate(pictures)],
-        'references':refs}
+        'references':refs,**({'videos':videos} if videos else {})}
 
 
 def enqueue(db,row,now,retention):

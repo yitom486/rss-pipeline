@@ -85,6 +85,14 @@ def prepare(payload,now,retention):
             if row.get('version') is not None and (type(row['version']) is not int or not 0<=row['version']<=9007199254740991):raise BatchError('invalid_version')
             blocks=row.get('contentBlocks',[])
             if not isinstance(blocks,list) or len(blocks)>2000 or any(not isinstance(b,dict) for b in blocks):raise BatchError('invalid_content_blocks')
+            videos=row.get('videoUrls',[])
+            if not isinstance(videos,list) or len(videos)>20:raise BatchError('invalid_video_urls')
+            for video in videos:
+                if isinstance(video,dict):
+                    for key in ('title','captionOriginal'):
+                        text(video.get(key),'video_'+key,2000,False)
+                    video=video.get('url')
+                public_url(video)
             text(row.get('id'),'id',256)
             text(row.get('titleHintZh'),'titleHintZh',1000,False)
             tags=row.get('tags',[])
@@ -127,6 +135,22 @@ def prepare(payload,now,retention):
     return batch_id,result
 
 
+def revision_hash(raw):
+    keys=('titleOriginal','contentText','excerptOriginal','contentStatus','contentBlocks','coverUrl','imageUrls','videoUrls','language')
+    value={k:raw.get(k) for k in keys}
+    for key in ('contentBlocks','imageUrls','videoUrls'):value[key]=raw.get(key) or []
+    return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def text_changed(old,item):
+    from .anime_video import text_without_videos
+    raw=json.loads(old['upstream_data'] or '{}');incoming=item['upstream']
+    return (old['title']!=item['title'] or old['language']!=item['language'] or
+            (raw.get('imageUrls') or [])!=(incoming.get('imageUrls') or []) or raw.get('coverUrl')!=incoming.get('coverUrl') or
+            text_without_videos(old['material'])!=text_without_videos(item['material']) or
+            text_without_videos(old['excerpt'])!=text_without_videos(item['excerpt']))
+
+
 def accept(db,payload,now,retention):
     from .anime import ingest,fingerprint
     batch_id,items=prepare(payload,now,retention)
@@ -138,22 +162,49 @@ def accept(db,payload,now,retention):
             if previous['payload_hash']!=digest:raise BatchError('batchId_already_used_with_different_payload',409)
             db.rollback()
             return {**json.loads(previous['receipt']),'replayed':True}
+        eligible=[];stale=0;existing={}
         for item in items:
-            old=db.execute('SELECT channel FROM anime_articles WHERE url=?',(item['url'],)).fetchone()
+            old=db.execute('SELECT * FROM anime_articles WHERE url=?',(item['url'],)).fetchone()
             if old and old['channel']!=item['channel']:raise BatchError('existing_url_has_different_channel',409)
-        added=ingest(db,items,now,retention,commit=False)
+            existing[item['url']]=old
+            if old:
+                previous_raw=json.loads(old['upstream_data'] or '{}');before=previous_raw.get('version');after=item['upstream'].get('version')
+                if type(before) is int:
+                    if after is None or after<before:stale+=1;continue
+                    if after==before:
+                        if revision_hash(previous_raw)!=revision_hash(item['upstream']):raise BatchError('same_version_has_different_content',409)
+                        continue
+            eligible.append(item)
+        added=ingest(db,[item for item in eligible if existing[item['url']] is None],now,retention,commit=False)
+        updated=0;media_updates=0
         ids=[]
+        eligible_urls={item['url'] for item in eligible}
         for item in items:
             row=db.execute('SELECT * FROM anime_articles WHERE url=?',(item['url'],)).fetchone()
             ids.append({'upstreamId':item['upstream']['id'],'articleId':row['id'],'sourceUrl':item['url']})
+            if item['url'] not in eligible_urls:continue
+            previous_raw=json.loads(row['upstream_data'] or '{}')
+            incoming_version=item['upstream'].get('version');previous_version=previous_raw.get('version')
+            new_revision=(existing[item['url']] is not None and incoming_version is not None and
+                          (previous_version is None or incoming_version>previous_version) and text_changed(row,item))
+            if new_revision:
+                if row['result'] is not None:
+                    db.execute('''INSERT OR REPLACE INTO anime_article_versions VALUES (?,?,?,?,?,?,?)''',
+                        (row['id'],row['url'],row['channel'],row['published_at'],row['first_seen'],json.dumps(dict(row),ensure_ascii=False),now))
+                db.execute('''UPDATE anime_articles SET result=NULL,attempts=0,next_retry=0,last_error=NULL,
+                    archived_at=NULL,revision=revision+1 WHERE id=?''',(row['id'],))
+                db.execute('DELETE FROM anime_article_research WHERE article_id=?',(row['id'],))
+                updated+=1
             db.execute('''UPDATE anime_articles SET intake_mode='push',upstream_data=?,
+                source_generation=source_generation+?,
                 upstream_received_at=CASE WHEN intake_mode!='push' OR upstream_received_at IS NULL THEN ? ELSE upstream_received_at END WHERE id=?''',
-                       (json.dumps(item['upstream'],ensure_ascii=False),now,row['id']))
+                       (json.dumps(item['upstream'],ensure_ascii=False),int(revision_hash(previous_raw)!=revision_hash(item['upstream'])),now,row['id']))
             if item['images']:
                 db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=?',
                            (json.dumps(item['images'],ensure_ascii=False),now,row['id']))
-            # Published prose keeps its true input scope until a successful rewrite.
-            if row['result'] is None and row['archived_at'] is None and row['attempts']<3:
+            # Keep a published snapshot readable while a substantive revision runs.
+            current=db.execute('SELECT * FROM anime_articles WHERE id=?',(row['id'],)).fetchone()
+            if current['result'] is None and current['archived_at'] is None and current['attempts']<3:
                 changed=(row['intake_mode']!='push' or any(row[k]!=item[k] for k in ('title','excerpt','material','input_scope','language')))
                 db.execute('''UPDATE anime_articles SET material=?,input_scope=?,title=?,excerpt=?,language=?,source=?,content_hash=? WHERE id=?''',
                            (item['material'],item['input_scope'],item['title'],item['excerpt'],item['language'],item['source'],fingerprint(item),row['id']))
@@ -161,10 +212,12 @@ def accept(db,payload,now,retention):
                     db.execute('DELETE FROM anime_editorial_reviews WHERE article_id=?',(row['id'],))
                     db.execute('DELETE FROM anime_article_research WHERE article_id=?',(row['id'],))
                     db.execute('UPDATE anime_articles SET next_retry=0,last_error=NULL WHERE id=?',(row['id'],))
-            if row['result'] is not None:
+            if current['result'] is not None:
                 from .anime_site import enqueue
-                enqueue(db,db.execute('SELECT * FROM anime_articles WHERE id=?',(row['id'],)).fetchone(),now,retention)
-        receipt={'batchId':batch_id,'received':len(items),'added':added,'duplicates':len(items)-added,
+                previous=db.execute('SELECT event_id FROM anime_site_outbox WHERE article_id=? ORDER BY version DESC LIMIT 1',(row['id'],)).fetchone()
+                event=enqueue(db,db.execute('SELECT * FROM anime_articles WHERE id=?',(row['id'],)).fetchone(),now,retention)
+                if event and (previous is None or previous[0]!=event):media_updates+=1
+        receipt={'batchId':batch_id,'received':len(items),'added':added,'updated':updated,'mediaUpdated':media_updates,'duplicates':len(items)-added-updated,'staleSkipped':stale,
                  'state':'accepted','replayed':False,'items':ids}
         db.execute('INSERT INTO anime_ingest_batches VALUES (?,?,?,?)',(batch_id,digest,now,json.dumps(receipt,ensure_ascii=False)))
         db.commit()

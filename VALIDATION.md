@@ -380,3 +380,14 @@
 - 完整uv run pytest -q：261 passed；新增8项名称策略测试及更新原硬拦截测试，覆盖畸形名称元数据不阻断、自然翻译不伪造来源、不确定专名原文回退、可靠译名优先、有把握的人名允许翻译，未知事实来源仍拒绝。
 - 真实恢复任务已观察4条成功，包括旧429稿；结果同时出现已核实译名、无逐字网页证据的合理译法，以及不确定ヨワラー保留原文，证明不再被旧译名门槛阻断。其余任务继续自动处理，最终状态另按实时队列查询。
 - 最终复核8/8整理成功、8/8网站投递成功；当前push队列pending0/retrying0/archived0，网站pending0/retrying0/archived0。8篇均标明仅取得摘要、保留引用导读与结构化正文，内部name_diagnostics/译名可信度标签未泄露到公开HTML或Markdown。
+
+## 原稿视频链接、官方iframe与上游升版补链（2026-11-06）
+
+- 用户授权用官方iframe呈现来源视频，不下载/代理/转码、不保证平台播放、不进行音视频理解。接收contentText/段落中的YouTube/B站链接以及可选videoUrls（每条最多20），按平台视频ID去重，严格匹配官方域名和ID生成固定播放器URL，不采用上游/模型任意iframe HTML或属性；未知平台不嵌入。
+- 原生JSON正文支持引用已知video_id安排位置，程序补充未定位的来源视频于事实正文后、背景前，始终附原平台观看链接。YouTube使用youtube-nocookie，B站官方player，默认autoplay0、16:9自适应、懒加载、strict-origin-when-cross-origin，不沿用图片no-referrer。
+- 上游版本幂等已实装：低版本及版本化稿件之后的无版本旧包跳过；同版本同实质内容不触发ACP或中断在途任务，同版本不同内容409。新版本只补裸视频链接或显式视频字段时保留已发正文、直接排队新成品；正文/图片实质变更才重新整理，GUID与原发布时间保持，旧版快照继续可读，完成后按GUID去重替换。
+- source_generation条件提交防止原稿更新期间旧模型结果/错误回写覆盖新素材，并清理旧核查缓存。仍保持三路、单ACP进程、最多三次及15天保留。回执新增updated/mediaUpdated/staleSkipped。
+- RSS和网站采用同版播放器HTML及观看链接，过滤iframe的阅读器仍有文本入口。RSS新增news:version（urn:anime-rss:news:1）与成品投递版本一致；下游RSS兜底需解析并走同一防旧版本规则，无版本旧RSS不能同时间戳覆盖已有推送版本，避免回滚播放器。
+- 完整uv run pytest -q：282 passed，新增21项验证URL各种形式归一、伪造域/用户密码/无效ID拒绝、只生成固定iframe、插入位置/观看链接、无模型视频补链、版本重复/冲突/防旧覆盖、快照可读及在途结果过时保护。
+- 部署前约67MB一致性备份并恢复验证，处理空闲时暂停/恢复timer，重启接收Web加载逻辑，ACP未重启。发现5篇已发原稿确有YouTube链接，未添加外部猜测链接，零ACP调用补送：delivered5/failed0，全部保持原GUID，网站pending0/retrying0/archived0。
+- 公网anime.xml HTTP200，抽验目标稿含YouTube官方iframe、原平台观看链接、news:version。没有声称网站前端清洗器/CSP已放行或视频实际可播放；下游需要放行两个官方frame域、保留生成的iframe并识别RSS版本。交接ANIME_VIDEO_HANDOFF.md。

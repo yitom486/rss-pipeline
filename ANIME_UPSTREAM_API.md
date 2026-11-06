@@ -76,7 +76,7 @@ Content-Type: application/json
 }
 ```
 
-items实际会返回每条的对应关系。added统计新增稿件或既有展会公告的新版本；duplicates统计未产生新版本的URL。accepted表示已经持久化入库，**不代表已经整理完成或发布**。上游决定选题，本机不再评分、搁置或跳过有效来稿；按接收顺序处理，发布受处理队列及模型接口状态影响。
+items实际会返回每条的对应关系。added统计新建稿件，updated统计版本化正文/图片修订进入重新整理，mediaUpdated统计已发稿直接生成的新媒体投递事件；duplicates统计未新建或重新整理的URL（可包含媒体补充），staleSkipped标记其中被忽略的旧版本。accepted表示已经持久化入库，**不代表已经整理完成或发布**。上游决定选题，本机不再评分、搁置或跳过有效来稿；按接收顺序处理，发布受处理队列及模型接口状态影响。
 
 - 相同batchId和相同内容重试：HTTP200，replayed=true，返回第一次的回执，不重复生成。JSON键顺序与缩进不影响重试识别。
 - 相同batchId换了内容：HTTP409。修正内容应使用新的batchId；网络超时重试须保留原batchId、fetchedAt与原批次内容，不要每次重建时间戳。
@@ -140,6 +140,8 @@ status = httpx.get(
 
 整理后端已切换常驻OpenCode 2 ACP；这不改变上游JSON契约、原推送令牌、三个RSS地址或15天保留规则。认证ops接口的aiBackend现为acp，依然以批次逐条状态判断发布结果。
 # 成品主动推送补充
+
+视频可直接写入contentText/段落text，或使用videoUrls可选字段；同源旧稿补链请递增version，已支持保持GUID更新、防旧版本覆盖与正文修订时保留上一版。接入及下游iframe域名要求见ANIME_VIDEO_HANDOFF.md。
 
 新版可附带contentStatus(full/partial/excerpt)、contentBlocks数组、非负整数version及imageUrls对象中的id/alt/captionOriginal/creditOriginal/contextBefore/contextAfter/origin/width/height。正文仍通过contentText提供。本机保存素材元数据并负责图片筛选、图注与最终Markdown排版，详见ANIME_RICH_ARTICLES.md。图片数量上限和接口鉴权不变。
 

@@ -14,6 +14,7 @@ body_blocks是事实正文，按信息组织完整说明，适当压缩重复内
 有图注时准确译为中文，无图注时不能臆造画面描述。将图片块放在相关段落之后，不把图片统一堆到末尾；同图只出现一次。保留的信息可以用小标题、列表或表格组织，重点可以加粗，但不用大段加粗。
 background、analysis仍单独提供，作为正文之后的背景与解读，不把来源事实全部挪进解读。content_status为partial/excerpt时必须如实限定材料范围。
 所有块文本禁止原始HTML、任意Markdown链接和自造图片地址，程序会生成Markdown/HTML。body_blocks不能为空，不要把summary简单复制成唯一正文。'''
+PROMPT+='''\n若有video_candidates，可在相关正文段落后加入{"type":"video","video_id":"候选ID","caption":"依据原文说明的中文标签"}。只能选择实际候选ID，不输出iframe代码，不声称观看/分析了视频画面，不据视频链接编造剧情；程序负责生成官方播放器与原平台观看链接。'''
 
 
 def image_id(url):return 'img_'+hashlib.sha256(url.encode()).hexdigest()[:20]
@@ -63,9 +64,9 @@ def candidates(row):
     return result[:50]
 
 
-def validate(blocks,pictures):
+def validate(blocks,pictures,videos=()):
     if not isinstance(blocks,list) or not 1<=len(blocks)<=160:raise AIError('AI_invalid_rich_blocks')
-    known={p['id']:p for p in pictures};out=[];seen=set();has_text=False
+    known={p['id']:p for p in pictures};known_videos={v['id']:v for v in videos};out=[];seen=set();has_text=False
     def text(value,limit=6000):
         if not isinstance(value,str) or not value.strip() or len(value)>limit:raise AIError('AI_invalid_rich_blocks')
         return value.strip()
@@ -85,6 +86,13 @@ def validate(blocks,pictures):
             if any(not isinstance(r,list) or len(r)!=len(headers) for r in rows):raise AIError('AI_invalid_rich_blocks')
             out.append({'type':kind,'headers':[text(x,500) for x in headers],
                         'rows':[[text(x,2000) for x in r] for r in rows]});has_text=True
+        elif kind=='video':
+            identity=block.get('video_id')
+            if not isinstance(identity,str) or identity not in known_videos:raise AIError('AI_unknown_video_reference')
+            if identity in seen:continue
+            seen.add(identity);caption=block.get('caption') or ''
+            if not isinstance(caption,str) or len(caption)>2000:raise AIError('AI_invalid_rich_blocks')
+            out.append({'type':'video','video_id':identity,'caption':caption.strip()})
         elif kind=='image':
             identity=block.get('image_id')
             if not isinstance(identity,str) or identity not in known:raise AIError('AI_unknown_image_reference')
@@ -103,7 +111,7 @@ def validate(blocks,pictures):
 def transform(value,fn):
     if isinstance(value,str):return fn(value)
     if isinstance(value,list):return [transform(x,fn) for x in value]
-    if isinstance(value,dict):return {k:(v if k in ('type','image_id') else transform(v,fn)) for k,v in value.items()}
+    if isinstance(value,dict):return {k:(v if k in ('type','image_id','video_id') else transform(v,fn)) for k,v in value.items()}
     return value
 
 
@@ -137,9 +145,11 @@ def inline(value,html_mode=False):
     return ''.join(out)
 
 
-def render(row):
+def render(row,*,video_embeds=True):
+    from . import anime_video
     row=dict(row);result=json.loads(row['result']);e=html.escape
-    known={p['id']:p for p in candidates(row)};markdown=[];markup=[]
+    known={p['id']:p for p in candidates(row)};videos={v['id']:v for v in anime_video.candidates(row)}
+    used_videos=set();markdown=[];markup=[]
     def paragraph(value):
         for text in re.split(r'\n\s*\n',value):
             if text.strip():markdown.append(inline(text.strip()));markup.append('<p>'+inline(text.strip(),True)+'</p>')
@@ -169,6 +179,9 @@ def render(row):
             lines+=['| '+' | '.join(inline(x).replace('\n',' ') for x in r)+' |' for r in b['rows']]
             markdown.append('\n'.join(lines))
             markup.append('<table><thead><tr>'+''.join('<th>'+inline(x,True)+'</th>' for x in b['headers'])+'</tr></thead><tbody>'+''.join('<tr>'+''.join('<td>'+inline(x,True)+'</td>' for x in r)+'</tr>' for r in b['rows'])+'</tbody></table>')
+        elif kind=='video' and b['video_id'] in videos:
+            md,body=anime_video.render(videos[b['video_id']],b.get('caption') or '',embed=video_embeds)
+            markdown.append(md);markup.append(body);used_videos.add(b['video_id'])
         elif kind=='image' and b['image_id'] in known:
             p=known[b['image_id']];caption=b.get('caption') or '';credit=p['creditOriginal']
             url=p['url'].replace('<','%3C').replace('>','%3E')
@@ -176,6 +189,10 @@ def render(row):
             note=' · '.join(x for x in (caption,credit,'图片来源：'+row['source']) if x)
             markdown.append('*'+escape_md(note)+'*')
             markup.append('<figure><img src="'+e(p['url'],quote=True)+'" alt="'+e(caption or p['alt'],quote=True)+'" loading="lazy" referrerpolicy="no-referrer" style="max-width:100%;height:auto" /><figcaption>'+e(note)+'</figcaption></figure>')
+    # A source can add video links after publication, without re-running ACP.
+    for identity,video in videos.items():
+        if identity not in used_videos:
+            md,body=anime_video.render(video,embed=video_embeds);markdown.append(md);markup.append(body)
     if result.get('background') or result.get('analysis'):
         markdown.append('## 背景与解读');markup.append('<h2>背景与解读</h2>')
         for key in ('background','analysis'):
