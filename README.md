@@ -161,3 +161,5 @@ docker compose up -d --force-recreate rsshub
 ```
 
 订阅路由已配置为 `/github/trending/daily/any`；`daily` 可改为 `weekly` / `monthly`，`any` 表示不限编程语言，也可改为 `python` / `rust` / `typescript` 等。公开取源检查可运行 `uv run python scripts/feed_probe.py`（工作目录 `/root/rss-pipeline`），不调用模型、不写数据库、不发送消息。需要检查 HTTP 200 和有效 RSS 条目，不能只凭容器启动判断来源恢复。
+
+独立的 [B 站公开分集元数据服务](BILIBILI_METADATA.md) 通过现有 HTTPS 域名提供鉴权接口，使用独立 SQLite 缓存和 systemd 进程，不影响资讯服务。

@@ -1,0 +1,22 @@
+[Unit]
+Description=Bilibili public episode metadata cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/root/rss-pipeline
+EnvironmentFile=/root/.config/bilibili-metadata/service.env
+ExecStart=/root/.local/bin/uv run --frozen --no-sync python -m rss_pipeline.bilibili_metadata
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/root/rss-pipeline
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=128
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
