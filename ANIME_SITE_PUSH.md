@@ -2,7 +2,15 @@
 
 上游仍推原稿到 `/feeds/ingest`，本机沿用现有 ACP 编辑流程。新稿整理成功后，成品与发送任务在同一 SQLite 事务保存，立即尝试 POST 到网站；独立任务每30秒检查失败重试。RSS 地址继续可订阅、补拉。
 
-发送端已实现。网站接收 HTTPS 地址和独立鉴权令牌尚未配置，当前任务等待配置，不代表已在网站展示。
+已接通网站 `https://celadon-news-sync.yezhe1547.workers.dev/feeds/push`，私有配置 `ANIME_SITE_WEBHOOK_FORMAT=batch_v1`。令牌保存在本机0600环境文件的 ANIME_SITE_WEBHOOK_TOKEN，对应网站 NEWS_PUSH_TOKEN，不进入 Git。真实资讯首次发送及同 GUID 重推均获 HTTP200 确认；页面实际渲染仍以网站端为准。
+
+## 当前网站协议（batch_v1）
+
+POST 请求为 `{batchId: eventId, items: [item]}`；每次发送一条成品，满足网站每批1–50条限制。item 保留 channel、title、sourceUrl、publishedAt、images 等字段，`guid` 使用稳定 RSS GUID，`link` 为 sourceUrl，`contentHtml`/`contentMarkdown` 对应成品正文。无封面时省略 coverUrl，避免网站拒绝 null。
+
+网站返回 `{ok:true, batchId:原批次ID, received:1, skipped:0}`；发送器验证 ok、batchId、received 后记录成功。同 GUID 可安全重推，失败仍用同一批次ID及GUID。事件版本作为字段一并提供，但网站是否按版本拒绝旧更新尚未独立验收。网站应按自身规则处理15天过期；本机清理不等于自动删网站副本。
+
+以下为原通用单事件协议说明，默认保留以便兼容；当前网站通过 batch_v1 适配，不要求实现下面的单事件确认格式。
 
 ## 网站需要提供的接口
 

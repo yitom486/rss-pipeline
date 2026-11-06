@@ -109,6 +109,26 @@ def article_status(db,article_id):
     return {'state':state,'eventId':row['event_id'],'version':row['version'],'deliveredAt':row['delivered_at'],'lastError':row['last_error'],'nextRetryAt':row['next_retry']}
 
 
+def wire_payload(row):
+    """Keep the outbox immutable; adapt its snapshot to the configured receiver."""
+    envelope=json.loads(row['payload'])
+    if os.environ.get('ANIME_SITE_WEBHOOK_FORMAT')!='batch_v1':return row['payload'].encode()
+    article=envelope['article']
+    item={**article,'guid':article['id'],'link':article['sourceUrl'],
+          'contentHtml':article['html'],'contentMarkdown':article['markdown'],
+          'eventId':envelope['eventId'],'version':envelope['version']}
+    if item['coverUrl'] is None:item.pop('coverUrl')
+    return json.dumps({'batchId':envelope['eventId'],'items':[item]},ensure_ascii=False,separators=(',',':')).encode()
+
+
+def valid_ack(ack,row):
+    if not isinstance(ack,dict) or ack.get('ok') is not True:return False
+    if os.environ.get('ANIME_SITE_WEBHOOK_FORMAT')=='batch_v1':
+        return ack.get('batchId')==row['event_id'] and ack.get('received')==1
+    return (ack.get('eventId')==row['event_id'] and ack.get('articleId')=='urn:sha256:'+row['article_id']
+            and ack.get('version')==row['version'])
+
+
 def deliver_due(db,client,now,limit=10):
     target=os.environ.get('ANIME_SITE_WEBHOOK_URL','');token=os.environ.get('ANIME_SITE_WEBHOOK_TOKEN','')
     report={'delivered':0,'failed':0}
@@ -129,7 +149,7 @@ def deliver_due(db,client,now,limit=10):
             AND delivered_at IS NULL AND lease_until<=? AND next_retry<=?''',(now+120,row['event_id'],now,now)).rowcount
         db.commit()
         if not claimed:continue
-        raw=row['payload'].encode()
+        raw=wire_payload(row)
         headers={'Authorization':'Bearer '+token,'Content-Type':'application/json; charset=utf-8',
                  'Idempotency-Key':row['event_id'],'X-Anime-Timestamp':str(now)}
         secret=os.environ.get('ANIME_SITE_SIGNING_SECRET','')
@@ -148,8 +168,7 @@ def deliver_due(db,client,now,limit=10):
                         data.extend(chunk)
                         if len(data)>65536:raise ValueError('ack too large')
                     ack=json.loads(data)
-                    if (not isinstance(ack,dict) or ack.get('ok') is not True or ack.get('eventId')!=row['event_id']
-                            or ack.get('articleId')!='urn:sha256:'+row['article_id'] or ack.get('version')!=row['version']):
+                    if not valid_ack(ack,row):
                         raise ValueError('invalid acknowledgement')
         except httpx.HTTPError:error='site_transport_error'
         except (ValueError,TypeError):error='site_invalid_ack'

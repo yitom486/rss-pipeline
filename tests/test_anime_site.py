@@ -141,3 +141,41 @@ def test_markdown_escapes_untrusted_text_instead_of_creating_arbitrary_links(tmp
         row['result']=json.dumps(result)
         markdown=anime_site.article_payload(row)['markdown']
         assert '![诱导]' not in markdown and '<script>' not in markdown
+
+
+def test_worker_batch_format_retries_stable_guid_and_requires_matching_ack(tmp_path,monkeypatch):
+    now=int(time.time());configured(monkeypatch)
+    monkeypatch.setenv('ANIME_SITE_WEBHOOK_FORMAT','batch_v1')
+    calls=[]
+    def handler(req):
+        payload=json.loads(req.content);calls.append(payload)
+        assert len(payload['items'])==1
+        item=payload['items'][0]
+        assert item['guid']==item['id']
+        assert item['link']==item['sourceUrl']
+        assert '资讯摘要' in item['contentHtml'] and '背景与解读' in item['contentMarkdown']
+        assert item['images'][0]['url'].endswith('.svg')
+        return httpx.Response(200,json={'ok':True,'received':1,'skipped':0,
+            'batchId':'wrong' if len(calls)==1 else payload['batchId']})
+    with anime.connect(tmp_path/'worker.db') as db,httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        row=published(db,now);anime_site.enqueue(db,row,now,15);db.commit()
+        assert anime_site.deliver_due(db,client,now)['failed']==1
+        assert anime_site.deliver_due(db,client,now+60)['delivered']==1
+        assert calls[0]==calls[1]
+
+
+@pytest.mark.parametrize('ack',[{'ok':True},{'ok':True,'received':0,'batchId':'test'},
+                                {'ok':False,'received':1,'batchId':'test'}])
+def test_worker_incomplete_or_failed_ack_not_accepted(monkeypatch,ack):
+    monkeypatch.setenv('ANIME_SITE_WEBHOOK_FORMAT','batch_v1')
+    assert not anime_site.valid_ack(ack,{'event_id':'test'})
+
+
+def test_worker_omits_missing_cover_instead_of_sending_null(tmp_path,monkeypatch):
+    monkeypatch.setenv('ANIME_SITE_WEBHOOK_FORMAT','batch_v1');now=int(time.time())
+    with anime.connect(tmp_path/'no-cover.db') as db:
+        row=dict(published(db,now));row['images']='[]'
+        anime_site.enqueue(db,row,now,15);db.commit()
+        job=db.execute('SELECT * FROM anime_site_outbox').fetchone()
+        item=json.loads(anime_site.wire_payload(job))['items'][0]
+        assert 'coverUrl' not in item and item['images']==[]

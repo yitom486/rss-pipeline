@@ -328,3 +328,11 @@
 - 完整离线回归 uv run pytest -q：223 passed；补充现有处理成功测试对自动入队的断言后，处理与成品投递相关30项再次通过。假 HTTP 验证鉴权、可选HMAC、图片、同事务回滚、幂等、429/500/超时/重定向重试、过期清理及并发租约。
 - 部署前完成约50MB一致性备份并恢复验证。已安装并启用 anime-rss-site.timer，执行成功；仅补入现有已完成上游稿，未重新调用模型。运行中继续有新稿完成，状态验收 pending19/retrying0。
 - 本机 RSS 与认证 ops 均 HTTP200。网站 URL/token 尚未提供，configured=false/authenticationConfigured=false，真实发送为0、状态 awaiting_configuration；没有声称网站已接收。网站接入契约见 ANIME_SITE_PUSH.md，仍需网站端实现/提供接口并联调。
+
+## 网站 Worker 批量接口联通（2026-11-06）
+
+- 用户提供成品 HTTPS Webhook 并将令牌配置到私密文件。仅检查凭据存在性；将网站地址及 batch_v1 选择器写入私有 env，未输出令牌、未改变模型/ACP配置。
+- 添加网站适配：请求 {batchId,items:[…]}，沿用 RSS GUID，提供 link/sourceUrl、contentHtml/contentMarkdown、图片及频道。每条独立请求便于重试；原单事件协议仍可显式使用。匹配 ok=true、原 batchId、received=1 才确认成功。
+- 真实首条成品获 HTTP200/received1/skipped0，同条稳定 GUID 重推后获正式确认。继续发送发现网站拒绝空封面 coverUrl=null（422）；修复为省略缺失封面，原失败任务重试成功。未省略有图稿件图片。
+- 联调时已有发送定时器并发消费，累计28个事件获确认、retrying0；最后新增稿手动发送 delivered1/failed0。RSS及认证ops均200，站点推送timer继续每30秒检查，RSS15分钟兜底不变。接口确认不等于浏览器页面缓存及渲染验收；未独立验证网站按 version 抵御旧更新。
+- 新增批次结构/稳定GUID/正文/图片/错误及缺失确认拒绝/无图字段省略测试；最终完整回归228项通过。
