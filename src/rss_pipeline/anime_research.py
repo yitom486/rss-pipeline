@@ -157,7 +157,7 @@ def gather(db, client, item, material, now, fetch):
     try:
         todo, usage, model = plan(client, item, material)
     except AIError as exc:
-        if str(exc) in ('AI_HTTP_429','AI_quota_exhausted'):
+        if str(exc) in ('AI_HTTP_429','AI_quota_exhausted','AI_primary_429_fallback_ready','AI_models_cooling_down'):
             return {'status':'rate_limited','retry_after':exc.retry_after,'error':str(exc),
                     'names':[],'sources':[],'checks':[{'stage':'plan','status':str(exc)}]}
         bundle.update(status='unavailable', checks=[{'stage':'plan','status':str(exc)}])

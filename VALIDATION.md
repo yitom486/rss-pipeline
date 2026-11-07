@@ -391,3 +391,14 @@
 - 完整uv run pytest -q：282 passed，新增21项验证URL各种形式归一、伪造域/用户密码/无效ID拒绝、只生成固定iframe、插入位置/观看链接、无模型视频补链、版本重复/冲突/防旧覆盖、快照可读及在途结果过时保护。
 - 部署前约67MB一致性备份并恢复验证，处理空闲时暂停/恢复timer，重启接收Web加载逻辑，ACP未重启。发现5篇已发原稿确有YouTube链接，未添加外部猜测链接，零ACP调用补送：delivered5/failed0，全部保持原GUID，网站pending0/retrying0/archived0。
 - 公网anime.xml HTTP200，抽验目标稿含YouTube官方iframe、原平台观看链接、news:version。没有声称网站前端清洗器/CSP已放行或视频实际可播放；下游需要放行两个官方frame域、保留生成的iframe并识别RSS版本。交接ANIME_VIDEO_HANDOFF.md。
+
+## 429日志排查、安全退避与Go Muse Contributor/high备用（2026-11-07）
+
+- 用户要求核对429原因，随后明确授权Go Muse Spark 1.3 Contributor/high临时备用。查systemd批次时间线确认单处理服务/文件锁，无上一轮未结束又叠加新批次；当前是同轮滚动3路，每路完成后补下一条。成功与429请求交错存在，不能由429直接认定请求过快。
+- 原生专用opencode.log未保留这些请求的完整错误响应，原ACP只记安全AI_HTTP_429。查询官方status.opencode.ai及/api/status，Go deepseek-v4.1-flash当前degraded，本日北京时间10:09起事件仍未恢复，网页标供应方异常、API后续标latency；与本机错误时段重合，是服务端波动的重要依据，未把它当成每次429精确归因，也未断言额度耗尽。
+- 新增白名单错误诊断：HTTP状态、固定供应方码/分类、额度窗口、退避秒数，不输出原始message/body/headers/密钥/请求或思考；识别容量拒绝、普通429和Go额度耗尽，传递Retry-After秒数/HTTP日期/retryAfterMs及ACP next时间。已有默认保守退避保留。
+- 配置用户指定主备模型：deepseek-v4.1-flash/high为主，muse-spark-1.3-contributor/high为备，均走同一Go提供方与常驻ACP。主429后结束并计入当前文章尝试，内部AI_primary_429_fallback_ready只短暂等待，下一尝试走备用，不在一次尝试内隐藏额外模型重试，每篇仍最多3次。
+- 主模型至少15分钟或更长服务端提示时间后只放1路恢复探测，其他走备用；旧在途成功不能撤销较新的429冷却。备用也429则退避，两者都冷却时未发送请求不计文章尝试。路由状态在0600私有文件持久保存，重启不忘冷却，无第三模型/HTTP自动回退，不修改账号隐私或主动启用按量计费。
+- 完整uv run pytest -q：308 passed；诊断与主备专项覆盖容量/额度区分、HTTP日期/毫秒退避、敏感内容不入日志、定向取消、持久冷却、下一尝试切换、普通错误不切模型、避免双模型来回重试、单路恢复探测、旧在途成功不撤销切换及三次预算/未发送不计数。
+- 在无在途任务时加载更新，真实最小备用推理JSON成功，实际model=muse-spark-1.3-contributor、effort=high。恢复自动调度；针对原4条429归档做一次人工预算恢复，旧失败历史保留，后续仍最多3次。约85MB数据库备份已完成并恢复验证。
+- 生产已实际发生新的主429并自动激活备用，原生health确认当前路由Muse/并发3；已有真实文章经Muse+ACP+high成功，网站投递无积压。并非所有任务已成功：复核时仍有1条因AI_unknown_research_reference达到三次上限归档，事实引用检查继续保留，不自动复活。交接ANIME_MODEL_FALLBACK.md。

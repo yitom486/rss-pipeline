@@ -92,7 +92,7 @@ systemctl status anime-rss-web anime-rss-collect.timer anime-rss-process.timer
 journalctl -u anime-rss-collect.service -n 30 --no-pager
 ```
 
-collect不调用AI；默认遵守源级频率。review只做日本选稿，不生成新资讯正文；`--review-limit`控制每批候选数。run先采集、选稿，再处理有限篇正文；`--process-channel events`只处理展会，不额外审核日本队列。publish仅重建本地XML。当前push模式下work不抓取来源、不选稿审核，直接按接收顺序处理原稿直至本轮容量用完。采集与处理分别持有collect/process锁，run兼容命令同时持有两个锁；锁占用时输出already_running并正常退出，HTTP服务独立只读。429按Retry-After持久化供应商冷却状态，本批立即停止继续调用；额度耗尽默认冷却一小时，普通限流至少一分钟，不静默切换模型或计费套餐。
+collect不调用AI；默认遵守源级频率。review只做日本选稿，不生成新资讯正文；`--review-limit`控制每批候选数。run先采集、选稿，再处理有限篇正文；`--process-channel events`只处理展会，不额外审核日本队列。publish仅重建本地XML。当前push模式下work不抓取来源、不选稿审核，直接按接收顺序处理原稿直至本轮容量用完。采集与处理分别持有collect/process锁，run兼容命令同时持有两个锁；锁占用时输出already_running并正常退出，HTTP服务独立只读。429按Retry-After持久化模型冷却状态；主模型受限后下一次处理尝试使用用户授权的Go Muse Spark 1.3 Contributor/high备用，主模型至少冷却15分钟后单路探测恢复。备用也受限则整体退避，不切换计费套餐，每篇仍最多3次尝试。
 
 rewrite仅重写指定的已发布条目，保留GUID、原始发布时间与来源；失败保留旧正文。成功更新processed_at、ETag和lastBuildDate。RSS展示标签变更即时作用于历史条目；网站已存入本地的旧正文需要按相同GUID重新拉取更新，单纯只新增未知GUID不会刷新旧文章。
 

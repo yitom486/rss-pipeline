@@ -2,13 +2,15 @@
 
 生产配置ANIME_AI_BACKEND=acp，后台通过私有Unix socket调用常驻OpenCode 2.0.32 ACP。Go模型仍为opencode-go/deepseek-v4.1-flash，每次会话明确设置并核验high。上游采集、认证ingest、URL去重、SQLite持久队列、图片输出、15天清理、备份与RSS地址保持。
 
+用户已授权[429临时备用](ANIME_MODEL_FALLBACK.md)：主模型429后下一次处理尝试使用Go Muse Spark 1.3 Contributor/high，冷却后单路探测恢复；不会绕开每篇最多3次的上限。
+
 ## 运行结构
 
 - anime-rss-acp.service常驻Python协议管理器，持有opencode2 acp及其私有OpenCode服务子进程；多条任务复用同一个ACP连接，不为每篇启动OpenCode。
 - anime-rss-process.service仍按批处理数据库队列，After/Requires依赖ACP服务；ACP完成握手、模型能力读取、私有socket创建后才通知systemd就绪。该依赖只用于处理服务，不绑定公开接收/订阅服务。
 - 当前push模式使用同一调度进程中的3个编辑线程，持续排空所有可处理稿件，某一路完成立即补下一条。线程各有独立SQLite连接和HTTP连接池；中央调度一次选出互不重复的任务，沿用进程级process文件锁阻止重复批次。网络和推理期间不持有数据库写锁；崩溃后未提交成品仍在待处理队列，下轮可恢复。
 - 单个常驻OpenCode ACP进程允许最多3个并发会话，按sessionId分别维护正文、工具、权限次数和取消状态，JSON-RPC按请求ID分发，协议写入逐帧保护。初始化受独立锁保护，避免三路同时启动多个原生进程；某会话删除失败不终止其他正在处理的会话。私有health响应包含concurrency和activeSessions。
-- 上游决定选题，本机不再批次选稿。核查计划与单篇编译各使用独立ACP会话，避免上下文串稿。Go密钥通过原私有env导入专用OpenCode凭据库，并限定Go provider，无自动切换其他模型、计费入口或HTTP回退。
+- 上游决定选题，本机不再批次选稿。核查计划与单篇编译各使用独立ACP会话，避免上下文串稿。Go密钥通过原私有env导入专用OpenCode凭据库，并限定Go provider；只使用用户指定主备模型，不自动切换其他计费入口或HTTP后端。
 - /run/anime-rss-acp为0700运行目录；acp.sock为0600。原稿和凭据不通过公网ACP接口传输。OpenCode使用独立XDG配置/数据目录，不改变用户其他OpenCode会话。
 - 完成或失败后删除本次原生会话；启动时清理该独占工作目录的残留会话。原生stdout只作ACP协议，思考消息不进入成品或日志，原生stderr不公开；应用记录安全错误码和会话/用量元数据。
 

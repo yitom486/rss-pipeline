@@ -571,6 +571,9 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
             anime_site.enqueue(db,ready,int(time.time()),int(os.environ.get('ANIME_RETENTION_DAYS','15')))
             counts['processed'] += 1
         except AIError as exc:
+            if str(exc)=='AI_models_cooling_down':
+                counts['deferred_until']=record_backoff(db,AIError('AI_HTTP_429',exc.retry_after),int(time.time()))
+                break
             blocked=record_backoff(db,exc,int(time.time()))
             latest=db.execute('SELECT source_generation FROM anime_articles WHERE id=?',(item['id'],)).fetchone()
             if not latest or latest[0]!=item.get('source_generation',0):
@@ -598,7 +601,8 @@ def record_processing_failure(db,identity,error,now,blocked=0,expected_generatio
     if not row or (expected_generation is not None and row['source_generation']!=expected_generation):return False
     attempt=row['attempts']+1
     exhausted=row['result'] is None and attempt>=anime_retry.MAX_ATTEMPTS
-    retry=0 if exhausted else max(blocked,now+min(86400,300*2**min(row['attempts'],8)))
+    delay=1 if error=='AI_primary_429_fallback_ready' else min(86400,300*2**min(row['attempts'],8))
+    retry=0 if exhausted else max(blocked,now+delay)
     changed=db.execute('UPDATE anime_articles SET attempts=?,last_error=?,next_retry=?,archived_at=? WHERE id=? AND source_generation=?',
                (attempt,error,retry,now if exhausted else None,identity,row['source_generation'])).rowcount
     if not changed:return False

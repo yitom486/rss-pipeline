@@ -1,5 +1,7 @@
 # 个人资讯助手
 
+动漫整理现支持[429临时主备路由](ANIME_MODEL_FALLBACK.md)：DeepSeek Flash/high为主，用户授权的Go Muse Spark 1.3 Contributor/high为备用，仍共用单ACP进程与每篇最多3次预算。
+
 动漫成品支持[官方视频iframe与旧稿升版补链](ANIME_VIDEO_HANDOFF.md)，只使用来源中的YouTube/B站地址，不下载或代理视频；RSS保留原平台观看入口。
 
 动漫新成品支持[引用导读与结构化图文正文](ANIME_RICH_ARTICLES.md)，按素材筛选图片、保留图注并穿插正文，统一输出Markdown/HTML。

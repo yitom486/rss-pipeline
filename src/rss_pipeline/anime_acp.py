@@ -7,6 +7,9 @@ from contextlib import suppress
 import json
 import hashlib
 import os
+import re
+import math
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import signal
 import socket
@@ -14,6 +17,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+import tempfile
 
 from .anime_ai import AIError
 
@@ -36,13 +40,16 @@ def configuration(model):
     permissions=[{'action':'*','resource':'*','effect':'deny'},
         {'action':'webfetch','resource':'https://*','effect':'ask'},
         {'action':'websearch','resource':'*','effect':'ask'}]
+    models={model:{'body':{'max_output_tokens':18000}}}
+    fallback=os.environ.get('ANIME_FALLBACK_MODEL')
+    if fallback:models[fallback]={'body':{'max_output_tokens':18000}}
     return {'$schema':'https://opencode.ai/config.json','model':selected,'default_agent':'anime-editor',
         'snapshots':False,'warming':False,'update':'disable','permissions':permissions,
         'policies':[{'action':'provider.use','resource':'*','effect':'deny'},
                     {'action':'provider.use','resource':'opencode-go','effect':'allow'}],
         'providers':{'opencode-go':{'settings':{'apiKey':'{env:OPENCODE_API_KEY}'},
             'headers':{'Authorization':'Bearer {env:OPENCODE_API_KEY}'},
-            'models':{model:{'body':{'max_output_tokens':18000}}}}},
+            'models':models}},
         'agents':{'anime-editor':{'mode':'primary','description':'动漫资讯编辑','model':selected+'#high',
             'steps':8,'system':SYSTEM,'permissions':permissions}}}
 
@@ -90,12 +97,55 @@ def parse_json(text):
     return found
 
 
+def error_diagnostics(error,now=None):
+    """Extract bounded safe signals; never log arbitrary messages or headers."""
+    now=time.time() if now is None else now
+    status=None;waits=[];limit=None;texts=[]
+    def delay(value,milliseconds=False):
+        try:
+            value=float(value)
+            if milliseconds:value/=1000
+            if math.isfinite(value):waits.append(max(0,min(86400,math.ceil(value))))
+        except (ValueError,TypeError,OverflowError):pass
+    def walk(value,depth=0):
+        nonlocal status,limit
+        if depth>8:return
+        if isinstance(value,str):
+            if depth==0:texts.append(value[:65536])
+            if len(value)<=65536 and value.startswith('{'):
+                with suppress(ValueError):walk(json.loads(value),depth+1)
+        elif isinstance(value,dict):
+            for key,child in list(value.items())[:100]:
+                normalized=key.lower().replace('_','').replace('-','')
+                if normalized in ('message','code','type','name','errorcode','error') and isinstance(child,str):texts.append(child[:65536])
+                if normalized in ('status','statuscode','httpstatus') and str(child).isdigit() and 100<=int(child)<=599:
+                    if status is None or int(child)==429:status=int(child)
+                elif normalized=='retryafter':
+                    try:delay(float(child))
+                    except (ValueError,TypeError):
+                        with suppress(ValueError,TypeError,OverflowError,AttributeError):delay(parsedate_to_datetime(child).timestamp()-now)
+                elif normalized=='retryafterms':delay(child,True)
+                elif normalized=='limitname' and child in ('5hour','5-hour','hourly','daily','weekly','monthly'):limit=child
+                if normalized not in ('request','requestbody','requestbodyvalues','prompt','instructions','messages'):walk(child,depth+1)
+        elif isinstance(value,list):
+            for child in value[:20]:walk(child,depth+1)
+    walk(error)
+    raw='\n'.join(texts).lower()
+    codes=('prefill_cap_refused','rate_limit_exceeded','tpm_limit_exceeded','rpm_limit_exceeded','max_concurrent_requests','gousagelimiterror','freeusagelimiterror')
+    code=next((code for code in codes if code in raw),None)
+    quota=any(k in raw for k in ('usage limit exceeded','quota exceeded','allowance exceeded','gousagelimiterror','freeusagelimiterror'))
+    reason='quota_exhausted' if quota else 'upstream_capacity' if code=='prefill_cap_refused' else 'rate_limit' if status==429 or code or '429' in raw or 'rate limit' in raw else 'unspecified'
+    return {'http_status':status,'reason':reason,'provider_code':code,'limit_window':limit,
+            'retry_after':max(waits) if waits else None}
+
+
 def classify(error):
     # Inspect only in memory; never return provider messages, bodies, URLs or headers.
     raw=json.dumps(error,ensure_ascii=False).lower()
-    if any(k in raw for k in ('usage limit exceeded','quota exceeded','allowance exceeded','gousagelimiterror')):
-        return AIError('AI_quota_exhausted')
-    if '429' in raw or 'rate.limit' in raw or 'rate limit' in raw:return AIError('AI_HTTP_429')
+    diagnostics=error_diagnostics(error)
+    if diagnostics['reason']=='quota_exhausted':
+        return AIError('AI_quota_exhausted',diagnostics['retry_after'])
+    if diagnostics['reason'] in ('rate_limit','upstream_capacity') or 'rate.limit' in raw:return AIError('AI_HTTP_429',diagnostics['retry_after'])
     if 'auth_required' in raw or 'unauthorized' in raw or '401' in raw:return AIError('AI_ACP_auth_required')
     return AIError('AI_ACP_request_failed')
 
@@ -116,6 +166,32 @@ class ACPProcess:
         self.process=None;self.pending={};self.counter=0;self.reader=None;self.stderr_reader=None
         self.sessions={};self.version=None;self.started_at=None
         self.start_lock=asyncio.Lock();self.send_lock=asyncio.Lock()
+        self.fallback_model=os.environ.get('ANIME_FALLBACK_MODEL') or None
+        if self.fallback_model==self.model:self.fallback_model=None
+        self.policy_path=Path(os.environ['ANIME_MODEL_ROUTING_STATE']) if os.environ.get('ANIME_MODEL_ROUTING_STATE') else None
+        self.primary_until=0;self.fallback_until=0;self.probing_primary=False
+        if self.policy_path and self.policy_path.exists():
+            with suppress(OSError,ValueError,TypeError,KeyError):
+                state=json.loads(self.policy_path.read_text())
+                if state['primary']==self.model and state['fallback']==self.fallback_model:
+                    self.primary_until=min(int(time.time())+86400,int(state['primary_until']))
+                    self.fallback_until=min(int(time.time())+86400,int(state['fallback_until']))
+
+    def save_policy(self):
+        if not self.policy_path:return
+        self.policy_path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        fd,name=tempfile.mkstemp(prefix='.model-routing-',dir=self.policy_path.parent)
+        try:
+            with os.fdopen(fd,'w') as out:json.dump({'primary':self.model,'fallback':self.fallback_model,
+                'primary_until':self.primary_until,'fallback_until':self.fallback_until},out)
+            os.replace(name,self.policy_path);self.policy_path.chmod(0o600)
+        finally:Path(name).unlink(missing_ok=True)
+
+    def routing_health(self):
+        return {'primaryModel':self.model,'fallbackModel':self.fallback_model,
+                'activeModel':self.fallback_model if self.fallback_model and (self.primary_until>time.time() or self.probing_primary) else self.model,
+                'primaryDeferredUntil':self.primary_until,'fallbackDeferredUntil':self.fallback_until,
+                'probingPrimary':self.probing_primary}
 
     async def start(self):
         async with self.start_lock:
@@ -213,6 +289,13 @@ class ACPProcess:
         if retry and active.get('future') and not active['future'].done():
             error=classify(retry.get('error',{}))
             if str(error) in ('AI_HTTP_429','AI_quota_exhausted'):
+                diagnostics=error_diagnostics(retry.get('error',{}))
+                next_at=retry.get('next')
+                if error.retry_after is None and isinstance(next_at,(int,float)) and not isinstance(next_at,bool):
+                    seconds=next_at/1000 if next_at>100000000000 else next_at
+                    if math.isfinite(seconds) and seconds>time.time():error.retry_after=min(86400,math.ceil(seconds-time.time()))
+                print(json.dumps({'component':'anime-acp','event':'provider_backoff','session_id':active['id'],
+                    'call':active.get('call'),**diagnostics,'retry_after':error.retry_after}),flush=True)
                 await self.send({'jsonrpc':'2.0','method':'session/cancel','params':{'sessionId':active['id']}})
                 if not active['future'].done():active['future'].set_exception(error)
 
@@ -233,7 +316,12 @@ class ACPProcess:
                 else:
                     future=self.pending.get(message.get('id'))
                     if future and not future.done():
-                        if 'error' in message:future.set_exception(classify(message['error']))
+                        if 'error' in message:
+                            error=classify(message['error'])
+                            if str(error) in ('AI_HTTP_429','AI_quota_exhausted'):
+                                print(json.dumps({'component':'anime-acp','event':'provider_backoff','rpc_id':message.get('id'),
+                                                  **error_diagnostics(message['error'])}),flush=True)
+                            future.set_exception(error)
                         else:future.set_result(message.get('result',{}))
         except (ValueError,OSError,AIError,asyncio.IncompleteReadError):pass
         finally:
@@ -257,16 +345,56 @@ class ACPProcess:
         return result
 
     async def generate(self,request,timeout=600):
+        model=self.model;now=int(time.time());probe=False
+        override=request.get('model_override')
+        if override:
+            if override not in (self.model,self.fallback_model):raise AIError('AI_ACP_model_unavailable')
+            model=override
+        elif self.fallback_model:
+            if self.primary_until>now:model=self.fallback_model
+            elif self.primary_until:
+                if self.probing_primary:model=self.fallback_model
+                else:self.probing_primary=True;probe=True
+        if model==self.fallback_model and self.fallback_until>now:
+            raise AIError('AI_models_cooling_down',self.fallback_until-now)
+        try:
+            result,usage,selected=await self.generate_once(request,timeout,model)
+            if model==self.model:
+                # An older in-flight primary success must not undo a newer 429.
+                if probe or override==self.model or not self.primary_until:self.primary_until=0
+            elif self.fallback_until<=time.time():self.fallback_until=0
+            self.save_policy()
+            return result,{**usage,'routing':'fallback' if model!=self.model else 'primary'},selected
+        except AIError as exc:
+            if str(exc) in ('AI_HTTP_429','AI_quota_exhausted') and self.fallback_model:
+                now=int(time.time());delay=max(60,int(exc.retry_after or (3600 if str(exc)=='AI_quota_exhausted' else 60)))
+                if model==self.model:
+                    self.primary_until=max(self.primary_until,now+min(86400,max(900,delay)))
+                    self.save_policy()
+                    print(json.dumps({'component':'anime-acp','event':'fallback_activated','primary':self.model,
+                        'fallback':self.fallback_model,'primary_until':self.primary_until}),flush=True)
+                    # End this processing attempt; the next one uses the fallback.
+                    # Do not hide an extra model retry inside the three-attempt budget.
+                    if self.fallback_until<=now:raise AIError('AI_primary_429_fallback_ready',1) from None
+                else:
+                    self.fallback_until=max(self.fallback_until,now+min(86400,delay));self.save_policy()
+            raise
+        finally:
+            if probe:self.probing_primary=False
+
+    async def generate_once(self,request,timeout=600,model_name=None):
         await self.start()
+        selected_model=model_name or self.model
         created=await self.rpc('session/new',{'cwd':str(self.workspace),'mcpServers':[]},40)
         sid=created['sessionId']
         active={'id':sid,'text':'','tools':{},'denied':0,'fetches':0,'searches':0,'allowed_urls':set(),
+                'call':hashlib.sha256(request.get('key','').encode()).hexdigest()[:12],
                 'allow_tools':request.get('key','').startswith('ses_anime_') and not request.get('key','').startswith(('ses_anime_research_','ses_anime_review_')),
                 'source_url':request.get('payload',{}).get('url')}
         self.sessions[sid]=active
         try:
             options={o['id']:o for o in created.get('configOptions',[])}
-            model='opencode-go/'+self.model
+            model='opencode-go/'+selected_model
             if model not in {o['value'] for o in options.get('model',{}).get('options',[])}:
                 raise AIError('AI_ACP_model_unavailable')
             selected=await self.rpc('session/set_config_option',{'sessionId':sid,'configId':'model','value':model},30)
@@ -298,7 +426,7 @@ class ACPProcess:
             usage={**finished.get('usage',{}),'transport':'acp','session_id':sid,'agent_version':self.version,
                    'effort':'high','tool_calls':len(active['tools']),'permissions_denied':active['denied']}
             print(json.dumps({'component':'anime-acp','event':'request_finished','call':hashlib.sha256(request.get('key','').encode()).hexdigest()[:12],'session_id':sid,'transport':'acp'}),flush=True)
-            return result,usage,self.model
+            return result,usage,selected_model
         except (AIError,asyncio.CancelledError) as exc:
             print(json.dumps({'component':'anime-acp','event':'request_failed','call':hashlib.sha256(request.get('key','').encode()).hexdigest()[:12],'error':str(exc) if isinstance(exc,AIError) else 'cancelled','transport':'acp'}),flush=True)
             with suppress(Exception):await self.send({'jsonrpc':'2.0','method':'session/cancel','params':{'sessionId':sid}})
@@ -359,7 +487,7 @@ async def serve(path,acp):
             if request.get('op')=='health':
                 response={'ok':True,'version':acp.version,'pid':acp.process.pid if acp.process else None,
                           'started_at':acp.started_at,'model':'opencode-go/'+acp.model,'effort':'high',
-                          'concurrency':concurrency,'activeSessions':len(acp.sessions)}
+                          'concurrency':concurrency,'activeSessions':len(acp.sessions),**acp.routing_health()}
             else:
                 async def execute():
                     async with slots:return await acp.generate(request)
