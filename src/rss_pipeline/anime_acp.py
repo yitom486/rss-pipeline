@@ -20,6 +20,7 @@ import uuid
 import tempfile
 
 from .anime_ai import AIError
+from .anime_retry import RETRY_SECONDS
 
 ROOT=Path('/root/.local/share/anime-rss')
 SOCKET=ROOT/'acp.sock'
@@ -367,7 +368,7 @@ class ACPProcess:
             return result,{**usage,'routing':'fallback' if model!=self.model else 'primary'},selected
         except AIError as exc:
             if str(exc) in ('AI_HTTP_429','AI_quota_exhausted') and self.fallback_model:
-                now=int(time.time());delay=max(60,int(exc.retry_after or (3600 if str(exc)=='AI_quota_exhausted' else 60)))
+                now=int(time.time());delay=max(RETRY_SECONDS,int(exc.retry_after or (3600 if str(exc)=='AI_quota_exhausted' else RETRY_SECONDS)))
                 if model==self.model:
                     self.primary_until=max(self.primary_until,now+min(86400,max(900,delay)))
                     self.save_policy()
@@ -375,7 +376,7 @@ class ACPProcess:
                         'fallback':self.fallback_model,'primary_until':self.primary_until}),flush=True)
                     # End this processing attempt; the next one uses the fallback.
                     # Do not hide an extra model retry inside the three-attempt budget.
-                    if self.fallback_until<=now:raise AIError('AI_primary_429_fallback_ready',1) from None
+                    if self.fallback_until<=now:raise AIError('AI_primary_429_fallback_ready',RETRY_SECONDS) from None
                 else:
                     self.fallback_until=max(self.fallback_until,now+min(86400,delay));self.save_policy()
             raise

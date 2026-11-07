@@ -2,8 +2,8 @@
 Description=Resume upstream article processing after each pass
 
 [Timer]
-OnBootSec=1min
-OnUnitInactiveSec=60s
+OnBootSec=30s
+OnUnitInactiveSec=30s
 Unit=anime-rss-process.service
 
 [Install]

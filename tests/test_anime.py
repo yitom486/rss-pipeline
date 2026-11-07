@@ -106,7 +106,7 @@ def test_failure_is_not_published_and_backs_off(tmp_path, monkeypatch, response)
         assert anime.process(db, client, 1, now)['failed'] == 1
         assert anime.process(db, client, 1, now)['failed'] == 0
         row = db.execute('SELECT * FROM anime_articles').fetchone()
-        assert row['result'] is None and row['next_retry'] == now + 300
+        assert row['result'] is None and row['next_retry'] >= now + 30
         assert 'test-only' not in row['last_error']
         assert len(calls) == 1
         assert anime.publish(db, tmp_path / 'public', 'https://rss.example.org', now, 30) == 0

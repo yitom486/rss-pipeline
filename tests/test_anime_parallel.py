@@ -117,3 +117,42 @@ def test_historical_exhausted_jobs_archived_once_without_another_model_call(tmp_
         assert anime.archive_exhausted(db,now+1)==0
         assert db.execute('SELECT attempts FROM anime_articles').fetchone()[0]==7
         assert db.execute('SELECT count(*) FROM anime_failure_log').fetchone()[0]==1
+
+
+def test_failed_article_waits_from_completion_and_rejoins_behind_waiting_articles(tmp_path,monkeypatch):
+    monkeypatch.setenv('ANIME_INTAKE_MODE','push')
+    now=int(time.time())
+    with anime.connect(tmp_path/'fair.db') as db:
+        anime.ingest(db,[dict(source='上游',channel='events',title='标题',url=f'https://example.org/{i}',
+            excerpt='原稿',published_at=now) for i in range(3)],now,15)
+        db.execute("UPDATE anime_articles SET intake_mode='push'");db.commit()
+        first=anime.generation_queue(db,3,now)[0]['id']
+        monkeypatch.setattr(anime.time,'time',lambda:now+100)
+        assert anime.record_processing_failure(db,first,'AI_invalid_output',now)
+        row=db.execute('SELECT * FROM anime_articles WHERE id=?',(first,)).fetchone()
+        assert row['next_retry']==now+130 and row['attempts']==1
+        assert first not in [r['id'] for r in anime.generation_queue(db,3,now+129)]
+        assert [r['id'] for r in anime.generation_queue(db,3,now+130)][-1]==first
+
+
+def test_drain_retries_without_blocking_following_jobs_and_archives_on_third_failure(tmp_path,monkeypatch):
+    monkeypatch.setenv('ANIME_INTAKE_MODE','push');monkeypatch.delenv('ANIME_SITE_WEBHOOK_URL',raising=False)
+    monkeypatch.setattr(anime.anime_research,'gather',lambda *args:{'names':[],'sources':[]})
+    # Use a shorter interval only in this test; production's 30 seconds is checked above.
+    monkeypatch.setattr(anime.anime_retry,'RETRY_SECONDS',1)
+    now=int(time.time());calls=[]
+    with anime.connect(tmp_path/'continue.db') as db:
+        anime.ingest(db,[dict(source='上游',channel='events',title='标题',url=f'https://example.org/{i}',
+            excerpt='原稿',published_at=now) for i in range(5)],now,15)
+        db.execute("UPDATE anime_articles SET intake_mode='push'");db.commit()
+        first=anime.generation_queue(db,1,now)[0]['id']
+        def enrich(client,item,*args):
+            calls.append(item['id'])
+            if item['id']==first:raise AIError('AI_invalid_output')
+            return ({'title_zh':'标题','summary':'摘要','background':'','analysis':''},{},'same')
+        monkeypatch.setattr(anime,'enrich',enrich)
+        result=anime.process_parallel(db,1,now,workers=1,drain=True)
+        assert result=={'processed':4,'failed':3,'stopReason':'queue_empty'}
+        assert calls[0]==first and first not in calls[1:5] and calls[5:]==[first,first]
+        row=db.execute('SELECT * FROM anime_articles WHERE id=?',(first,)).fetchone()
+        assert row['archived_at'] and row['attempts']==3

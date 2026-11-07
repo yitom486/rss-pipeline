@@ -162,7 +162,8 @@ def deliver_due(db,client,now,limit=10):
         _public_url(target)
     except (ValueError,OSError):return {**report,'state':'invalid_destination'}
     rows=db.execute('''SELECT * FROM anime_site_outbox WHERE delivered_at IS NULL
-        AND archived_at IS NULL AND attempts<3 AND next_retry<=? AND lease_until<=? AND expires_at>=? ORDER BY version LIMIT ?''',(now,now,now,limit)).fetchall()
+        AND archived_at IS NULL AND attempts<3 AND next_retry<=? AND lease_until<=? AND expires_at>=?
+        ORDER BY CASE WHEN attempts>0 THEN next_retry ELSE created_at END,version LIMIT ?''',(now,now,now,limit)).fetchall()
     for row in rows:
         claimed=db.execute('''UPDATE anime_site_outbox SET lease_until=? WHERE event_id=?
             AND delivered_at IS NULL AND archived_at IS NULL AND attempts<3 AND lease_until<=? AND next_retry<=?''',(now+120,row['event_id'],now,now)).rowcount
@@ -192,12 +193,15 @@ def deliver_due(db,client,now,limit=10):
         except httpx.HTTPError:error='site_transport_error'
         except (ValueError,TypeError):error='site_invalid_ack'
         if error:
-            delay=max(min(21600,60*2**min(row['attempts'],9)),min(86400,retry_after))
+            failed_at=max(now,int(time.time()))
+            delay=max(anime_retry.RETRY_SECONDS,min(86400,retry_after))
             exhausted=row['attempts']+1>=anime_retry.MAX_ATTEMPTS
             db.execute('UPDATE anime_site_outbox SET attempts=attempts+1,next_retry=?,lease_until=0,last_error=?,archived_at=? WHERE event_id=?',
-                       (0 if exhausted else now+delay,error,now if exhausted else None,row['event_id']))
-            anime_retry.record(db,'website_delivery',row['event_id'],row['attempts']+1,error,now)
-            db.execute('INSERT OR REPLACE INTO anime_site_delivery_state VALUES (?,?,?)',(destination,now+delay,error))
+                       (0 if exhausted else failed_at+delay,error,failed_at if exhausted else None,row['event_id']))
+            anime_retry.record(db,'website_delivery',row['event_id'],row['attempts']+1,error,failed_at)
+            shared=(error=='site_transport_error' or error in ('site_HTTP_401','site_HTTP_403','site_HTTP_404','site_HTTP_429')
+                    or error.startswith('site_HTTP_5') or error.startswith('site_HTTP_3') or retry_after>0)
+            if shared:db.execute('INSERT OR REPLACE INTO anime_site_delivery_state VALUES (?,?,?)',(destination,failed_at+delay,error))
             report['failed']+=1
             print(json.dumps({'stage':'website_delivery','eventId':row['event_id'],'error':error}))
         else:
@@ -205,7 +209,7 @@ def deliver_due(db,client,now,limit=10):
             db.execute('DELETE FROM anime_site_delivery_state WHERE destination_key=?',(destination,))
             report['delivered']+=1
         db.commit()
-        if error:break  # A broken destination must not receive a whole failing batch.
+        if error and shared:break  # Task-local bad data must not hold later articles.
     return report
 
 

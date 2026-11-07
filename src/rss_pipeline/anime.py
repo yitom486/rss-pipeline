@@ -247,7 +247,7 @@ def connect(path):
                   'revision': 'INTEGER NOT NULL DEFAULT 1', 'change_note': 'TEXT',
                   'source_published_at': 'INTEGER', 'source_type': 'TEXT', 'images': "TEXT NOT NULL DEFAULT '[]'", 'media_checked_at':'INTEGER NOT NULL DEFAULT 0',
                   'intake_mode':"TEXT NOT NULL DEFAULT 'local'", 'upstream_data':'TEXT','upstream_received_at':'INTEGER',
-                  'archived_at':'INTEGER','source_generation':'INTEGER NOT NULL DEFAULT 0'}
+                  'archived_at':'INTEGER','source_generation':'INTEGER NOT NULL DEFAULT 0','queue_at':'INTEGER'}
     for column, declaration in migrations.items():
         if column not in columns:
             db.execute(f'ALTER TABLE anime_articles ADD COLUMN {column} {declaration}')
@@ -466,7 +466,7 @@ def generation_queue(db, limit, now, channel='all'):
     if os.environ.get('ANIME_INTAKE_MODE')=='push':
         return db.execute('''SELECT * FROM anime_articles WHERE intake_mode='push'
             AND result IS NULL AND archived_at IS NULL AND attempts<3 AND next_retry<=? AND (?='all' OR channel=?)
-            ORDER BY coalesce(upstream_received_at,first_seen),id LIMIT ?''',
+            ORDER BY coalesce(queue_at,upstream_received_at,first_seen),id LIMIT ?''',
             (now,channel,channel,limit)).fetchall()
     rows = db.execute('''SELECT a.*,coalesce(r.score,0) AS editorial_score
         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
@@ -597,14 +597,14 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
 
 
 def record_processing_failure(db,identity,error,now,blocked=0,expected_generation=None):
+    now=max(now,int(time.time()))  # Delay starts when work fails, not when it began.
     row=db.execute('SELECT attempts,result,source_generation FROM anime_articles WHERE id=?',(identity,)).fetchone()
     if not row or (expected_generation is not None and row['source_generation']!=expected_generation):return False
     attempt=row['attempts']+1
     exhausted=row['result'] is None and attempt>=anime_retry.MAX_ATTEMPTS
-    delay=1 if error=='AI_primary_429_fallback_ready' else min(86400,300*2**min(row['attempts'],8))
-    retry=0 if exhausted else max(blocked,now+delay)
-    changed=db.execute('UPDATE anime_articles SET attempts=?,last_error=?,next_retry=?,archived_at=? WHERE id=? AND source_generation=?',
-               (attempt,error,retry,now if exhausted else None,identity,row['source_generation'])).rowcount
+    retry=0 if exhausted else max(blocked,now+anime_retry.RETRY_SECONDS)
+    changed=db.execute('UPDATE anime_articles SET attempts=?,last_error=?,next_retry=?,archived_at=?,queue_at=? WHERE id=? AND source_generation=?',
+               (attempt,error,retry,now if exhausted else None,None if exhausted else retry,identity,row['source_generation'])).rowcount
     if not changed:return False
     anime_retry.record(db,'processing',identity,attempt,error,now)
     return True
@@ -646,6 +646,7 @@ def process_parallel(db,limit,now,channel='all',workers=3,*,drain=False):
                 print(json.dumps({'stage':'parallel_worker','article':identity[:12],'error':'AI_worker_error'}))
                 return {'processed':0,'failed':1}
     workers=max(1,min(3,workers))
+    last_heartbeat=int(time.time())
     with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='anime-editor') as pool:
         futures={pool.submit(execute,row['id']):row['id'] for row in rows}
         while True:
@@ -654,14 +655,26 @@ def process_parallel(db,limit,now,channel='all',workers=3,*,drain=False):
                 for row in candidates:
                     if len(futures)>=workers:break
                     if row['id'] not in futures.values():futures[pool.submit(execute,row['id'])]=row['id']
-            if not futures:break
-            done,_=wait(futures,timeout=30,return_when=FIRST_COMPLETED)
+            if not futures:
+                if drain and not cooldown_until(db,int(time.time())):
+                    next_ready=db.execute('''SELECT min(next_retry) FROM anime_articles WHERE result IS NULL
+                        AND intake_mode='push' AND archived_at IS NULL AND attempts<3
+                        AND (?='all' OR channel=?)''',(channel,channel)).fetchone()[0]
+                    remaining=next_ready-time.time() if next_ready is not None else 0
+                    if 0<remaining<=anime_retry.RETRY_SECONDS:
+                        if int(time.time())-last_heartbeat>=30:
+                            anime_ops.heartbeat(db,report,int(time.time()));last_heartbeat=int(time.time())
+                        time.sleep(min(1,remaining))  # Scheduler waits; no editor lane is occupied.
+                        continue
+                break
+            done,_=wait(futures,timeout=1 if drain and len(futures)<workers else 30,return_when=FIRST_COMPLETED)
             for future in done:
                 futures.pop(future)
                 result=future.result()
                 for key in ('processed','failed'):report[key]+=result.get(key,0)
                 if result.get('deferred_until'):report['deferred_until']=max(report.get('deferred_until',0),result['deferred_until'])
-            if drain:anime_ops.heartbeat(db,report,int(time.time()))
+            if drain and (done or int(time.time())-last_heartbeat>=30):
+                anime_ops.heartbeat(db,report,int(time.time()));last_heartbeat=int(time.time())
         if drain:
             blocked=cooldown_until(db,int(time.time()))
             remaining=db.execute('''SELECT min(next_retry) FROM anime_articles WHERE result IS NULL
@@ -1080,8 +1093,8 @@ def main():
             if args.command=='failures':
                 print(json.dumps([dict(r) for r in db.execute('SELECT * FROM anime_failure_log ORDER BY id DESC LIMIT 100')],ensure_ascii=False));return
             if args.command=='requeue':
-                count=db.execute('''UPDATE anime_articles SET archived_at=NULL,attempts=0,next_retry=0,last_error=NULL
-                    WHERE id=? AND result IS NULL AND archived_at IS NOT NULL''',(args.article_id,)).rowcount
+                count=db.execute('''UPDATE anime_articles SET archived_at=NULL,attempts=0,next_retry=0,last_error=NULL,queue_at=?
+                    WHERE id=? AND result IS NULL AND archived_at IS NOT NULL''',(now,args.article_id)).rowcount
                 db.commit();print(json.dumps({'requeued':count}));return
             if args.command == 'status':
                 print(json.dumps({'articles': [dict(r) for r in db.execute(

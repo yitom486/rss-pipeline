@@ -102,8 +102,8 @@ def test_failover_request_counts_once_and_model_cooldown_does_not_consume_an_att
         db.execute("UPDATE anime_articles SET intake_mode='push'");db.commit()
         assert anime.process(db,client,1,now)['failed']==1
         row=db.execute('SELECT * FROM anime_articles').fetchone()
-        assert row['attempts']==1 and row['next_retry']==now+1
-        assert anime.process(db,client,1,now+2)['processed']==1
+        assert row['attempts']==1 and row['next_retry']>=now+30
+        assert anime.process(db,client,1,row['next_retry'])['processed']==1
         assert db.execute('SELECT model,attempts FROM anime_articles').fetchone()['model']==FALLBACK
         db.execute('UPDATE anime_articles SET result=NULL,attempts=0,next_retry=0');db.commit()
         def cooling(*args):raise AIError('AI_models_cooling_down',120)

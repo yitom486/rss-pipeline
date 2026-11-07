@@ -105,8 +105,9 @@ def test_failure_is_persistent_and_retries_identical_event_without_regeneration(
         row=published(db,now);identity=anime_site.enqueue(db,row,now,15);db.commit()
         assert anime_site.deliver_due(db,client,now)['failed']==1
         next_retry=db.execute('SELECT next_retry FROM anime_site_outbox').fetchone()[0]
-        assert next_retry>=now+(180 if failure=='429' else 60)
-        assert anime_site.deliver_due(db,client,now+1)['state']=='destination_cooldown'
+        assert next_retry>=now+(180 if failure=='429' else 30)
+        if failure!='bad_ack':assert anime_site.deliver_due(db,client,now+1)['state']=='destination_cooldown'
+        else:assert anime_site.deliver_due(db,client,now+1)=={'delivered':0,'failed':0}
         assert anime_site.deliver_due(db,client,next_retry)['delivered']==1
         assert requests[0].content==requests[1].content
         assert requests[0].headers['Idempotency-Key']==identity
@@ -198,3 +199,18 @@ def test_site_delivery_archives_after_three_attempts_and_keeps_snapshot(tmp_path
         assert state['pending']==state['retrying']==0 and state['archived']==1
         assert anime_site.article_status(db,row['id'])['state']=='archived_failed'
         assert db.execute('SELECT count(*) FROM anime_failure_log').fetchone()[0]==3
+
+
+def test_invalid_single_delivery_does_not_block_following_article(tmp_path,monkeypatch):
+    now=int(time.time());configured(monkeypatch);seen=[]
+    def handler(req):
+        seen.append(json.loads(req.content)['article']['sourceUrl'])
+        if seen[-1].endswith('/bad'):return httpx.Response(422,json={'error':'invalid article'})
+        return acknowledge(req)
+    with anime.connect(tmp_path/'local-failure.db') as db,httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        bad=published(db,now,'bad');anime_site.enqueue(db,bad,now,15)
+        good=published(db,now+1,'good');anime_site.enqueue(db,good,now+1,15);db.commit()
+        assert anime_site.deliver_due(db,client,now+2)=={'delivered':1,'failed':1}
+        assert len(seen)==2
+        job=db.execute('SELECT * FROM anime_site_outbox WHERE article_id=?',(bad['id'],)).fetchone()
+        assert job['attempts']==1 and job['next_retry']==now+32

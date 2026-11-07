@@ -192,7 +192,7 @@ def accept(db,payload,now,retention):
                     db.execute('''INSERT OR REPLACE INTO anime_article_versions VALUES (?,?,?,?,?,?,?)''',
                         (row['id'],row['url'],row['channel'],row['published_at'],row['first_seen'],json.dumps(dict(row),ensure_ascii=False),now))
                 db.execute('''UPDATE anime_articles SET result=NULL,attempts=0,next_retry=0,last_error=NULL,
-                    archived_at=NULL,revision=revision+1 WHERE id=?''',(row['id'],))
+                    archived_at=NULL,revision=revision+1,queue_at=? WHERE id=?''',(now,row['id']))
                 db.execute('DELETE FROM anime_article_research WHERE article_id=?',(row['id'],))
                 updated+=1
             db.execute('''UPDATE anime_articles SET intake_mode='push',upstream_data=?,

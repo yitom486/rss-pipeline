@@ -1,5 +1,6 @@
 """One shared automatic attempt budget and safe failure history."""
 MAX_ATTEMPTS=3
+RETRY_SECONDS=30
 
 
 def schema(db):

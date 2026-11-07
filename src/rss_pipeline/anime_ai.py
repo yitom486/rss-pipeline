@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import httpx
+from .anime_retry import RETRY_SECONDS
 
 
 class AIError(Exception):
@@ -36,7 +37,7 @@ def cooldown_until(db, now):
 def record_backoff(db, error, now):
     if str(error) not in ('AI_HTTP_429','AI_quota_exhausted'):
         return 0
-    delay=max(60,min(86400,int(error.retry_after or (3600 if str(error)=='AI_quota_exhausted' else 60))))
+    delay=max(RETRY_SECONDS,min(86400,int(error.retry_after or (3600 if str(error)=='AI_quota_exhausted' else RETRY_SECONDS))))
     until=max(cooldown_until(db,now),now+delay)
     db.execute('INSERT OR REPLACE INTO anime_provider_backoff VALUES (?,?,?)',(provider_key(),until,str(error)))
     db.commit()
