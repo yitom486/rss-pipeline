@@ -111,7 +111,11 @@ async def relay(reader, writer, client, api_key):
         if not isinstance(session, str) or not re.fullmatch(r'[A-Za-z0-9_-]{0,128}', session):
             raise ValueError('invalid session')
         body = validate_body(envelope['body'])
-        print(json.dumps({'event':'model_request_allowed','model':MODEL,'effort':'high','session_id':session}), flush=True)
+        data=json.loads(body)
+        tools=data.get('tools',[])
+        tool_names=[str(t.get('name') or (t.get('function') or {}).get('name') or '') for t in tools if isinstance(t,dict)] if isinstance(tools,list) else []
+        print(json.dumps({'event':'model_request_allowed','model':MODEL,'effort':'high','session_id':session,
+                          'tool_names':tool_names}), flush=True)
         headers = {
             'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json',
             'Accept': 'text/event-stream, application/json', 'Accept-Encoding': 'identity',

@@ -6,7 +6,9 @@
 - 一个常驻 `anime-rss-acp.service` 持有 OpenCode ACP。`anime` 和 `events` 各复用一个原生会话；所有该频道的核查与编译共用其 ID。同一频道的模型调用串行，不同频道可并行。每个任务明确要求只使用本轮资料。
 - 映射文件为 `/root/.local/share/anime-rss/acp-runtime-locked/workspace/channel-sessions.json`，OpenCode 自身数据位于该 runtime 下；均为私有持久目录。重启后以 `session/load` 加载原 ID；加载失败不自动新建。禁止在启动或任务结束时删除会话。
 - `anime-rss-acp.service` 使用 `PrivateNetwork=yes`。其 OpenCode 只能访问隔离网络内的本机监听端口，经私有 Unix socket 交给 `anime-rss-model-guard.service`；检查器验证请求的模型 ID，拒绝其他模型，并把合规请求转发到固定的 OpenCode Go endpoint。检查器日志只记录模型、强度与会话 ID，不记录密钥或正文。
-- 因 ACP 网络隔离，OpenCode 内置 websearch/webfetch 暂不可用；编辑器仅使用输入中提供的原稿及外部研究程序已取得的资料。主进程的公开资料获取和上游采集不在此隔离中。
+- 每篇稿件仅发起一次 `session/prompt`，智能体自行选择是否使用公开资料搜索、公开网页读取和 Bangumi 译名查询工具，再完成整理。工具通过私有 Unix socket 接入 `anime-rss-research.service`，不能绕过模型出口检查；实际取得的资料会供引用核验。ACP 任务等待工具连接后才开始。
+- 模型在工具调用前后可能产生多个 DeepSeek 推理请求；这是同一智能体任务的自然回合，不是多次提交稿件或创建新会话。任务失败仍按既有预算重试。
+- 两个频道长期复用会话，自动压缩较长上下文而保持原 session ID；摘要模型也受同一 DeepSeek/high 出口限制。历史消息保留在 OpenCode 会话存储中。
 - 验证时先保持 `anime-rss-process.timer` 停止。两个频道的真实 DeepSeek 测试及进程重启恢复均不读取生产资讯或发布内容。
 
 ## 以下为历史记录，不代表当前配置

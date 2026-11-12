@@ -251,14 +251,14 @@ def test_broker_client_disconnect_cancels_model_work(tmp_path,monkeypatch):
     asyncio.run(run())
 
 
-def test_permission_cancellation_resumes_same_session_once_with_existing_evidence(tmp_path,monkeypatch):
+def test_permission_cancellation_does_not_issue_a_second_prompt(tmp_path,monkeypatch):
     async def run():
         acp,log=client(tmp_path,monkeypatch)
         try:
-            result,usage,_=await acp.generate(generate_request(mode='deny_then_complete'))
-            assert result['value']=='recovered' and usage['permissions_denied']==1
+            with pytest.raises(anime_ai.AIError,match='AI_incomplete_response'):
+                await acp.generate(generate_request(mode='deny_then_complete'))
             prompts=[json.loads(x) for x in log.read_text().splitlines() if json.loads(x)['method']=='session/prompt']
-            assert len(prompts)==2 and prompts[0]['sessionId']==prompts[1]['sessionId']
+            assert len(prompts)==1
         finally:await acp.close()
     asyncio.run(run())
 

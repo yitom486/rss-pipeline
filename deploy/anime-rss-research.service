@@ -1,0 +1,20 @@
+[Unit]
+Description=Public research bridge for the isolated anime editor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/rss-pipeline
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime_research_tools
+RuntimeDirectory=anime-rss-research
+RuntimeDirectoryMode=0700
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

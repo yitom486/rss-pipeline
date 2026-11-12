@@ -1,8 +1,8 @@
 [Unit]
 Description=Persistent OpenCode 2 ACP editor for anime RSS
 Wants=network-online.target
-After=network-online.target anime-rss-model-guard.service
-Requires=anime-rss-model-guard.service
+After=network-online.target anime-rss-model-guard.service anime-rss-research.service
+Requires=anime-rss-model-guard.service anime-rss-research.service
 
 [Service]
 Type=notify
@@ -11,6 +11,7 @@ WorkingDirectory=/root/rss-pipeline
 Environment=PATH=/root/.local/bin:/root/.bun/bin:/usr/local/bin:/usr/bin:/bin
 Environment=ANIME_ACP_RUNTIME=/root/.local/share/anime-rss/acp-runtime-locked
 Environment=ANIME_CONCURRENCY=3
+Environment=ANIME_RESEARCH_REQUIRED=1
 ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime_acp --socket /run/anime-rss-acp/acp.sock
 RuntimeDirectory=anime-rss-acp
 RuntimeDirectoryMode=0700
