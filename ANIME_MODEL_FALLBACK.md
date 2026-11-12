@@ -1,5 +1,7 @@
 # 429临时备用模型与安全诊断
 
+**已停用。** 2026-11-12 用户要求只允许 DeepSeek V4.1 Flash/high，Muse 和所有其他模型均不再使用。此文以下内容仅保留历史，不代表当前生产配置；现行方案见 [ACP 说明](ANIME_ACP.md)。
+
 主模型仍为Go的deepseek-v4.1-flash/high；用户授权备用为同一Go提供方的muse-spark-1.3-contributor/high。使用同一常驻OpenCode2 ACP进程，三路会话上限不变，公开资讯不展示模型身份。
 
 ## 切换规则

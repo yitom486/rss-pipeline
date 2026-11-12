@@ -15,7 +15,7 @@ sessions={};count=0;pending=None
 log=os.environ['FAKE_LOG']
 def send(x):print(json.dumps(x),flush=True)
 def result(i,x):send({'jsonrpc':'2.0','id':i,'result':x})
-def options(s):return [{'id':'model','currentValue':s['model'],'options':[{'value':'opencode-go/deepseek-v4.1-flash'}]},{'id':'effort','currentValue':s['effort'],'options':[{'value':'high'}]}]
+def options(s):return [{'id':'model','currentValue':s['model'],'options':[{'value':'anime-locked/deepseek-v4.1-flash'}]},{'id':'effort','currentValue':s['effort'],'options':[{'value':'high'}]}]
 def update(s,x):send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':s,'update':x}})
 def finish(s,i,data):
  update(s,{'sessionUpdate':'agent_thought_chunk','content':{'type':'text','text':'DO_NOT_PUBLISH_REASONING'}})
@@ -27,8 +27,11 @@ for line in sys.stdin:
  if method=='initialize':result(i,{'protocolVersion':1,'agentInfo':{'version':'2.0.fake'}})
  elif method=='session/list':result(i,{'sessions':[]})
  elif method=='session/new':
-  count+=1;s='session-'+str(count);sessions[s]={'model':'opencode-go/deepseek-v4.1-flash','effort':'default'}
+  count+=1;s='session-'+str(count);sessions[s]={'model':'anime-locked/deepseek-v4.1-flash','effort':'default'}
   result(i,{'sessionId':s,'configOptions':options(sessions[s])})
+ elif method=='session/load':
+  s=p['sessionId'];sessions[s]={'model':'anime-locked/deepseek-v4.1-flash','effort':'default'}
+  result(i,{'configOptions':options(sessions[s])})
  elif method=='session/set_config_option':
   s=sessions[p['sessionId']];s[p['configId']]=p['value']
   if os.environ.get('FAKE_BAD_EFFORT') and p['configId']=='effort':s['effort']='low'
@@ -69,25 +72,67 @@ def client(tmp_path,monkeypatch,bad_effort=False):
 
 
 def generate_request(**payload):
+    payload.setdefault('channel','anime')
     return {'instructions':'输出JSON','payload':payload,'key':'ses_anime_test','max_output_tokens':18000}
 
 
-def test_one_process_handles_isolated_sessions_and_never_returns_thoughts_or_forged_sources(tmp_path,monkeypatch):
+def test_one_process_reuses_one_session_per_channel_and_never_returns_thoughts_or_forged_sources(tmp_path,monkeypatch):
     async def run():
         acp,log=client(tmp_path,monkeypatch)
         try:
             a,usage,model=await acp.generate(generate_request(value='one'))
             pid=acp.process.pid
             b,_,_=await acp.generate(generate_request(value='two'))
-            assert acp.process.pid==pid and a['session']!=b['session']
+            event,_,_=await acp.generate(generate_request(value='event',channel='events'))
+            assert acp.process.pid==pid and a['session']==b['session'] and event['session']!=a['session']
             assert a['value']=='one' and b['value']=='two'
             assert a['_acp_sources']==[] and 'DO_NOT_PUBLISH_REASONING' not in json.dumps(a)
             assert usage['transport']=='acp' and usage['effort']=='high'
             assert model=='deepseek-v4.1-flash'
             calls=[json.loads(x) for x in log.read_text().splitlines()]
             assert sum(x['method']=='initialize' for x in calls)==1
-            assert sum(x['method']=='session/delete' for x in calls)==2
+            assert sum(x['method']=='session/new' for x in calls)==2
+            assert not any(x['method']=='session/delete' for x in calls)
         finally:await acp.close()
+    asyncio.run(run())
+
+
+def test_channel_session_id_survives_process_restart(tmp_path,monkeypatch):
+    async def run():
+        first,log=client(tmp_path,monkeypatch)
+        try:
+            _,usage,_=await first.generate(generate_request(value='first'))
+            sid=usage['session_id']
+        finally:await first.close()
+        second,_=client(tmp_path,monkeypatch)
+        try:
+            _,usage,_=await second.generate(generate_request(value='second'))
+            assert usage['session_id']==sid
+            methods=[json.loads(x)['method'] for x in log.read_text().splitlines()]
+            assert methods.count('session/new')==1 and methods.count('session/load')==1
+        finally:await second.close()
+    asyncio.run(run())
+
+
+def test_same_channel_is_serialized_and_other_channel_can_run(tmp_path):
+    async def run():
+        acp=anime_acp.ACPProcess(tmp_path,{})
+        entered=asyncio.Event();release=asyncio.Event();started=[]
+        async def routed(request,timeout,channel):
+            started.append(request['payload']['value'])
+            if request['payload']['value']=='first':
+                entered.set();await release.wait()
+            return channel
+        acp.generate_routed=routed
+        first=asyncio.create_task(acp.generate(generate_request(value='first')))
+        await entered.wait()
+        queued=asyncio.create_task(acp.generate(generate_request(value='second')))
+        other=asyncio.create_task(acp.generate(generate_request(value='event',channel='events')))
+        assert await asyncio.wait_for(other,1)=='events'
+        assert started==['first','event'] and not queued.done()
+        release.set()
+        assert await first=='anime' and await queued=='anime'
+        assert started==['first','event','second']
     asyncio.run(run())
 
 
@@ -151,7 +196,7 @@ def test_agent_native_sources_are_verified_and_unknown_web_urls_rejected(monkeyp
     with pytest.raises(anime_ai.AIError,match='AI_unknown_research_reference'):anime.enrich(None,item,'原文素材','article')
 
 
-def test_private_broker_socket_reuses_process_and_closes_sessions(tmp_path,monkeypatch):
+def test_private_broker_socket_reuses_process_and_channel_session(tmp_path,monkeypatch):
     async def run():
         acp,log=client(tmp_path,monkeypatch);path=tmp_path/'b.sock'
         server=asyncio.create_task(anime_acp.serve(path,acp))
@@ -170,7 +215,7 @@ def test_private_broker_socket_reuses_process_and_closes_sessions(tmp_path,monke
             first=await call(generate_request(value='one'))
             second=await call(generate_request(value='two'))
             assert first['ok'] and second['ok']
-            assert first['usage']['session_id']!=second['usage']['session_id']
+            assert first['usage']['session_id']==second['usage']['session_id']
             assert (await call({'op':'health'}))['pid']==health['pid']
         finally:
             server.cancel()
@@ -196,9 +241,9 @@ def test_broker_client_disconnect_cancels_model_work(tmp_path,monkeypatch):
             methods=[]
             for _ in range(200):
                 methods=[json.loads(x)['method'] for x in log.read_text().splitlines()]
-                if 'session/delete' in methods:break
+                if 'session/cancel' in methods:break
                 await asyncio.sleep(.01)
-            assert 'session/cancel' in methods and 'session/delete' in methods
+            assert 'session/cancel' in methods and 'session/delete' not in methods
         finally:
             server.cancel()
             try:await server
@@ -227,7 +272,7 @@ PARALLEL_FAKE=FAKE.replace('sessions={};count=0;pending=None',
     'sessions={};count=0;pending=None;cohort={};waiting={}')
 PARALLEL_FAKE=PARALLEL_FAKE.replace("if mode=='429':",'''if mode=='parallel':
    cohort[s]=(i,data)
-   if len(cohort)==3:
+   if len(cohort)==2:
     pieces={sid:json.dumps({'value':value['value'],'session':sid}) for sid,(rid,value) in cohort.items()}
     for sid in reversed(list(cohort)):
      text=pieces[sid];update(sid,{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text[:len(text)//2]}})
@@ -242,16 +287,17 @@ PARALLEL_FAKE=PARALLEL_FAKE.replace("elif method=='session/cancel':",'''elif met
  elif method=='session/cancel':''')
 
 
-def test_one_native_process_multiplexes_three_interleaved_sessions(tmp_path,monkeypatch):
+def test_one_native_process_multiplexes_two_channel_sessions(tmp_path,monkeypatch):
     async def run():
         acp,log=client(tmp_path,monkeypatch);(tmp_path/'fake.py').write_text(PARALLEL_FAKE)
         try:
-            results=await asyncio.wait_for(asyncio.gather(*(acp.generate(generate_request(mode='parallel',value=str(i))) for i in range(3))),10)
-            assert [r[0]['value'] for r in results]==['0','1','2']
-            assert len({r[1]['session_id'] for r in results})==3 and acp.sessions=={}
+            results=await asyncio.wait_for(asyncio.gather(*(acp.generate(generate_request(mode='parallel',value=channel,channel=channel)) for channel in ('anime','events'))),10)
+            assert [r[0]['value'] for r in results]==['anime','events']
+            assert len({r[1]['session_id'] for r in results})==2 and acp.sessions=={}
             calls=[json.loads(x) for x in log.read_text().splitlines()]
             assert sum(x['method']=='initialize' for x in calls)==1
-            assert sum(x['method']=='session/delete' for x in calls)==3
+            assert sum(x['method']=='session/new' for x in calls)==2
+            assert not any(x['method']=='session/delete' for x in calls)
         finally:await acp.close()
     asyncio.run(run())
 
@@ -265,7 +311,7 @@ def test_cancel_one_session_does_not_cancel_other_session(tmp_path,monkeypatch):
                 if acp.sessions and any(s.get('future') for s in acp.sessions.values()):break
                 await asyncio.sleep(.01)
             sid=next(iter(acp.sessions));pid=acp.process.pid
-            result,_,_=await acp.generate(generate_request(value='unaffected'))
+            result,_,_=await acp.generate(generate_request(value='unaffected',channel='events'))
             task.cancel()
             with pytest.raises(asyncio.CancelledError):await task
             assert result['value']=='unaffected' and result['session']!=sid

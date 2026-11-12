@@ -1,6 +1,6 @@
 # 个人资讯助手
 
-动漫整理现支持[429临时主备路由](ANIME_MODEL_FALLBACK.md)：DeepSeek Flash/high为主，用户授权的Go Muse Spark 1.3 Contributor/high为备用，仍共用单ACP进程与每篇最多3次预算。
+动漫整理固定使用DeepSeek V4.1 Flash/high，不启用备用模型。动漫和漫展各自复用一个持久ACP会话；网络隔离及本机模型出口检查阻止其他模型调用，见[ACP说明](ANIME_ACP.md)。
 
 动漫成品支持[官方视频iframe与旧稿升版补链](ANIME_VIDEO_HANDOFF.md)，只使用来源中的YouTube/B站地址，不下载或代理视频；RSS保留原平台观看入口。
 
@@ -8,7 +8,7 @@
 
 动漫成品现支持[处理完成后主动推送网站](ANIME_SITE_PUSH.md)，带持久队列、幂等版本、失败重试和15天保留；已接通网站 Worker 成品接口，RSS订阅继续保留。
 
-上游来稿由同一调度进程内3个编辑线程并发整理，复用单个常驻OpenCode ACP进程的独立会话；上游负责选材，本机逐条执行。
+上游来稿由调度进程的编辑线程处理，复用单个常驻OpenCode ACP进程；动漫与漫展各用一个会话，同一频道的模型任务顺序执行。
 
 独立的[动漫与国内展会 RSS 服务](ANIME_RSS.md)已采用[上游批量推送原稿](ANIME_UPSTREAM_API.md)：另一台服务器负责采集，本机使用常驻OpenCode 2 ACP，沿用Go Flash与high思考，对上游来稿逐条完成译名核查、翻译摘要及“背景与解读”，通过原域名发布RSS供网站订阅。本机新闻采集已停用，历史内容保留15天；推送的正文与图片保存入库，每篇最多50张原图引用，支持图文正文与Media RSS。公开内容不显示模型信息。
 

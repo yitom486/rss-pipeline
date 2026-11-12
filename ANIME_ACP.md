@@ -1,5 +1,18 @@
 # 动漫 RSS：OpenCode 2 ACP 整理后端
 
+## 当前方案（2026-11-12）
+
+- 固定 `deepseek-v4.1-flash`，出口强制 high；取消 Muse 和全部其他备用模型。429 仍按现有队列策略处理，不能自动切换模型。
+- 一个常驻 `anime-rss-acp.service` 持有 OpenCode ACP。`anime` 和 `events` 各复用一个原生会话；所有该频道的核查与编译共用其 ID。同一频道的模型调用串行，不同频道可并行。每个任务明确要求只使用本轮资料。
+- 映射文件为 `/root/.local/share/anime-rss/acp-runtime-locked/workspace/channel-sessions.json`，OpenCode 自身数据位于该 runtime 下；均为私有持久目录。重启后以 `session/load` 加载原 ID；加载失败不自动新建。禁止在启动或任务结束时删除会话。
+- `anime-rss-acp.service` 使用 `PrivateNetwork=yes`。其 OpenCode 只能访问隔离网络内的本机监听端口，经私有 Unix socket 交给 `anime-rss-model-guard.service`；检查器验证请求的模型 ID，拒绝其他模型，并把合规请求转发到固定的 OpenCode Go endpoint。检查器日志只记录模型、强度与会话 ID，不记录密钥或正文。
+- 因 ACP 网络隔离，OpenCode 内置 websearch/webfetch 暂不可用；编辑器仅使用输入中提供的原稿及外部研究程序已取得的资料。主进程的公开资料获取和上游采集不在此隔离中。
+- 验证时先保持 `anime-rss-process.timer` 停止。两个频道的真实 DeepSeek 测试及进程重启恢复均不读取生产资讯或发布内容。
+
+## 以下为历史记录，不代表当前配置
+
+原有多模型、每任务新建会话、工具网络访问和 HTTP 回滚描述均已被上述方案取代，不要按历史步骤恢复。
+
 生产配置ANIME_AI_BACKEND=acp，后台通过私有Unix socket调用常驻OpenCode 2.0.32 ACP。Go模型仍为opencode-go/deepseek-v4.1-flash，每次会话明确设置并核验high。上游采集、认证ingest、URL去重、SQLite持久队列、图片输出、15天清理、备份与RSS地址保持。
 
 用户已授权[429临时备用](ANIME_MODEL_FALLBACK.md)：主模型429后下一次处理尝试使用Go Muse Spark 1.3 Contributor/high，冷却后单路探测恢复；不会绕开每篇最多3次的上限。
