@@ -1,5 +1,8 @@
 # 密钥与环境变量 —— 绝不提交
 .env
+*.env
+.env.*
+!.env.example
 
 # 数据库与 SQLite 临时文件
 *.db

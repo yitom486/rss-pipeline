@@ -1,4 +1,6 @@
-# Telegram 原生富文本预览
+# Telegram 原生富文本预览（历史记录）
+
+此文记录早期原型的验证范围。当前行为、命令和媒体限制见 [README](README.md) 与 [输出说明](OUTPUT_FORMATS.md)。
 
 ## 范围
 

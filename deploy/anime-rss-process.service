@@ -1,16 +1,17 @@
 [Unit]
-Description=Process upstream news with three concurrent editor threads
+Description=Edit queued anime and event articles
 Wants=network-online.target
 After=network-online.target anime-rss-acp.service
 Requires=anime-rss-acp.service
 
+# Set ANIME_PUBLIC_BASE_URL in the anime environment file.
 [Service]
 Type=oneshot
 WorkingDirectory=/root/rss-pipeline
 Environment=PATH=/root/.local/bin:/root/.bun/bin:/usr/local/bin:/usr/bin:/bin
 Environment=ANIME_CONCURRENCY=3
 Environment=ANIME_RICH_REQUIRED=1
-ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime work --drain --base-url https://tomy.wutsuu0577.sbs/feeds
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime work --drain
 TimeoutStartSec=infinity
 NoNewPrivileges=true
 PrivateTmp=true

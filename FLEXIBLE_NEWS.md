@@ -38,7 +38,7 @@ uv run python -m rss_pipeline.news_plan tech --env-file .env
 uv run pytest -q tests/test_flexible_news.py
 ```
 
-实际切换前备份数据库和配置。统一动漫 collect、work、serve、monitor 的模式和数据库位置。先验证采集来源可访问，再按上表管理 anime-rss-collect.timer。保留处理、网站投递和监控任务。恢复 push 时停用采集计时器，尚未处理的主机稿件留在原库并受保留期限约束。清空模型名可恢复原编辑流程。配置变更在进程重新读取配置后生效。
+实际切换前备份数据库和配置。统一动漫 collect、work、serve、monitor 的模式和数据库位置。先验证采集来源可访问，再按上表管理 anime-rss-collect.timer。保留处理、网站投递和监控任务。恢复 push 时停用采集计时器，尚未处理的主机稿件留在原库并受保留期限约束。设置对应的翻译运行时为 off 可关闭初稿。配置变更在进程重新读取配置后生效。
 
 监控按模式检查最近一次新批次和最近一次状态为 ok 的主机取源。连续 24 小时没有对应活动时分别报 upstream_stale 和 collection_stale。无历史记录时从监控开始观察算起。任一来源成功即可刷新采集时间，重复内容的新批次也会刷新批次时间。该告警不能证明有新文章发布。告警发送使用既有配置。
 
@@ -55,5 +55,5 @@ ANIME_ACP_SOCKET=/run/anime-rss-acp/acp.sock
 
 - 动漫服务可选 `http`（未设置时）、`acp`（现有 OpenCode 编辑服务）或 `codex-native`。Codex 在处理进程中运行，需要服务用户自己的 Codex 登录态。可选 `ANIME_CODEX_BIN` 和 `ANIME_CODEX_MODEL`，留空模型名沿用 Codex 默认。设置 `ANIME_ACP_TRANSPORT=direct` 可在该进程内直接使用原生协议。科技进程独立使用 `TECH_ACP_TRANSPORT`。
 - `ANIME_TRANSLATION_RUNTIME` 和 `TECH_TRANSLATION_RUNTIME` 各自接受 `off`、`loopback`（默认，需配对应模型名）或 `opencode-v2`。OpenCode 选项会把原文交给已有的 DeepSeek 模型服务，可能消耗额度。启用时在对应进程配置 `ANIME_ACP_SOCKET`，并升级同一台主机上的私有代理。初稿按科技、动漫分开会话。任一段失败则整份草稿作废，终审使用原文。
-- `deploy/anime-rss-process.service` 保留现有生产环境对 ACP 服务的依赖。仅使用 Codex 且不使用 OpenCode 初稿时，独立部署可以从该模板去掉 `Requires=anime-rss-acp.service` 及对应的启动顺序依赖。
+- `deploy/anime-rss-process.service` 默认依赖 ACP 服务。仅使用 Codex 且不使用 OpenCode 初稿时，独立部署可以从该模板去掉 `Requires=anime-rss-acp.service` 及对应的启动顺序依赖。
 - 在实际服务环境运行 `uv run python -m rss_pipeline.news_plan anime` 和 `uv run python -m rss_pipeline.news_plan tech` 预览选择。预览不会验证模型额度或连接私有套接字。

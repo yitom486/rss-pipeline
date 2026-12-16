@@ -2,10 +2,11 @@
 Description=Anime RSS feeds and authenticated upstream ingestion
 After=network.target
 
+# Set ANIME_PUBLIC_BASE_URL in the anime environment file.
 [Service]
 WorkingDirectory=/root/rss-pipeline
 Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime serve --base-url https://tomy.wutsuu0577.sbs/feeds
+ExecStart=/root/.local/bin/uv run --frozen --no-dev python -m rss_pipeline.anime serve
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

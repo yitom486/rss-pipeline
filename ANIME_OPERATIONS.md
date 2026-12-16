@@ -1,10 +1,10 @@
 # 动漫RSS运行维护
 
-当前沿用SQLite持久任务队列，未引入Redis。原稿、图片元数据、编辑成品、历史版本、批次回执与公开RSS统一按最近15天窗口保留；时间窗口校验、每轮处理前清理和HTTP订阅展示共同生效，默认ANIME_RETENTION_DAYS=15。旧的本机候选仍与推送队列隔离。
+SQLite 任务队列支持三种采集模式。默认保留 15 天，线上数据窗口由 ANIME_RETENTION_DAYS 控制。下文按模板路径举例，其他安装路径参见 [Linux 安装指南](LINUX_SETUP.md)。
 
 ## 自动备份与恢复验证
 
-- anime-rss-backup.timer每天03:10 UTC（北京时间11:10，另有最多60秒随机延迟）运行，Persistent=true。
+- anime-rss-backup.timer 每天03:10 UTC（北京时间 11:10，另有最多60秒随机延迟）运行，Persistent=true。
 - SQLite backup API读取一致快照，覆盖WAL中已提交的数据，快照切换为独立DELETE日志格式；不直接复制正在写入的数据库文件。
 - 每次做integrity_check，再恢复到隔离临时数据库验证结构与资讯数量。验证成功才原子落盘并轮换旧文件，失败不替换、不清理既有备份。
 - 自动快照目录：/root/.config/anime-rss/backups/daily，目录0700、文件0600；自动快照文件保留15天。该目录内只轮换anime-*.db，不删除其他目录的手工/部署备份。
@@ -55,9 +55,9 @@ systemctl list-timers 'anime-rss-*'
 
 两者复用ingest Bearer认证，公开网站只需要读取原RSS，不应拿到这个令牌。完整契约见ANIME_UPSTREAM_API.md。
 
-## 不变的对接
+## 采集活动与保留
 
-推送入口、原令牌、模型及high设置、三个订阅地址保持。采集端应只提交最近15天的原稿，过期输入返回422；同一批次仍可幂等重试，但超过15天的回执不再查询。正文图片仍保存URL引用，支持SVG，不包含图片文件备份。
+监控按采集模式区分 upstream_stale 与 collection_stale。连续 24 小时没有新批次或成功采集时告警。活动记录不保证有新稿发布。回执按保留窗口查询，图片只保存链接。
 
 
 ## 可选Slack通知适配

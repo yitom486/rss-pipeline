@@ -1,6 +1,6 @@
 # B 站公开分集元数据服务
 
-Base URL：`https://tomy.wutsuu0577.sbs`
+Base URL：`https://news.example.com`
 
 `GET /v1/bilibili/media/{mediaId}`，请求头使用 `Authorization: Bearer <BILIBILI_METADATA_TOKEN>`。应由网站后端或 Cloudflare Worker 调用，不把 Token 下发浏览器。
 

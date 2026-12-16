@@ -1,4 +1,11 @@
 # 开发与验证记录
+
+## 2026-12-16 文档与部署模板
+
+- 离线测试 376 项通过。两份示例环境都能由 news_plan 解析。在隔离的临时空库中验证了 status、backup、verify-backup、healthz 和三个可解析的 RSS 端点。
+- 检查 Markdown 本地链接和安装、收稿、翻译指南的 shell 语法。未切换线上服务、发送稿件或验证真实外网回执。
+- 历史记录中的部署状态仅对应记录当日。站点地址使用示例域名。当前配置以 [配置速查](CONFIGURATION.md) 为准。
+
 ## 2026-12-16 独立选择动漫终审与翻译初稿
 
 - 完整离线回归 `uv run --offline pytest -q` 通过 376 项。模拟 CLI 覆盖动漫 Codex 的 SDK 和直连、异常 JSON、临时工作目录清理、凭据过滤、来源过滤及无效后端拒绝。另测 OpenCode 翻译会话隔离与分段失败处理。
@@ -172,7 +179,7 @@
 - `uv run pytest -q`：51 项通过；`uv run python scripts/check_codex_protocol.py` 与 `git diff --check` 通过。
 - 功能提交 `e1c9c46` 已快进合并到正式目录 master；正式目录 51 项测试再次通过。重启前只读检查无 running 任务，06:37:53 UTC 重启 rss-bot.service 后确认 active/running；定时入口下一轮自动加载新增来源，未修改 cron、凭据或数据库结构。
 
-日期：2026-09-30 UTC。开发工作树 `/root/rss-native-preview`，分支 `feature/news-assistant-v1`。正式部署目录 `/root/rss-pipeline`。
+日期：2026-09-30 UTC。开发工作树 `<旧开发目录>`，分支 `feature/news-assistant-v1`。正式部署目录 `/root/rss-pipeline`。
 
 ## 正式部署
 
@@ -214,7 +221,7 @@
 - App Server 完成 initialize / initialized 握手。
 - account/read 确认登录类型 chatgpt；未读取/输出认证内容。
 - model/list 返回 8 个目录条目，默认 gpt-6.1-sol；目录不等于每个模型的权限验证。
-- thread/start 的 instructionSources 确认加载 `/root/rss-native-preview/AGENTS.md`。
+- thread/start 的 instructionSources 确认加载 `<旧开发目录>/AGENTS.md`。
 - 第一轮记住测试代号；关闭并重启 App Server 后 resume 原 thread，正确回答代号。
 - 实际动态调用 news_remember_preference，将测试偏好保存到隔离数据库。
 - 实际动态调用 news_save_report，保存报告并取得报告编号。
