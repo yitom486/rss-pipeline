@@ -29,7 +29,8 @@ import httpx
 from .material import ArticleText, _public_url
 from . import local_translation
 from .anime_env import load_env
-from .core import collection
+from .core import collection, editing
+from .adapters.sqlite_editions import SQLiteEditions
 from .core.articles import describe_change, fingerprint, timestamp
 from .adapters.sqlite_articles import CollectionStore, ingest
 from .adapters.anime_sources import SourceRegistry
@@ -318,6 +319,16 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
     else:
         rows = generation_queue(db, limit, now, channel)
     counts = {'processed': 0, 'failed': 0}
+    store = SQLiteEditions(db, anime_site.enqueue, int(os.getenv('ANIME_RETENTION_DAYS', '15')))
+
+    def gather(article, text):
+        return anime_research.gather(db, client, article, text, int(time.time()),
+                                     lambda c, u: research_get(db, c, u, article))
+
+    def editor(article, text, scope):
+        return enrich(client, article, text, scope)
+
+    research = None if os.getenv('ANIME_AI_BACKEND') == 'acp' else gather
     cms_token = None
     for row in rows:
         item = dict(row)
@@ -363,39 +374,19 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
                        (material, scope, item['id'],item.get('source_generation',0))).rowcount
             db.commit()
             if not changed:counts['superseded']=counts.get('superseded',0)+1;continue
-        item['input_scope'] = scope
         try:
-            if os.environ.get('ANIME_AI_BACKEND')=='acp':
-                item['research']={'status':'agent_managed','names':[],'sources':[],'checks':[]}
-            else:
-                item['research'] = anime_research.gather(db, client, item, material, int(time.time()), lambda c,u: research_get(db,c,u,item))
-            if item['research'].get('status')=='rate_limited':
-                raise AIError(item['research']['error'],item['research'].get('retry_after'))
-            result, usage, model = enrich(client, item, material, scope)
-            if os.environ.get('ANIME_AI_BACKEND')=='acp' and item.get('research'):
-                checked=int(time.time())
-                db.execute('INSERT OR REPLACE INTO anime_article_research VALUES (?,?,?,?,?,?)',
-                           (item['id'],json.dumps(item['research'],ensure_ascii=False),model,'{}',checked,checked+30*86400))
-            changed=db.execute('''UPDATE anime_articles SET result=?,model=?,usage=?,processed_at=?,
-                          material=?,input_scope=?,attempts=attempts+1,last_error=NULL WHERE id=? AND source_generation=?''',
-                       (json.dumps(result, ensure_ascii=False), model, json.dumps(usage), now, material, scope, item['id'],item.get('source_generation',0))).rowcount
-            if not changed:
-                db.rollback()
-                db.execute('DELETE FROM anime_article_research WHERE article_id=?',(item['id'],));db.commit()
-                counts['superseded']=counts.get('superseded',0)+1;continue
-            ready=db.execute('SELECT * FROM anime_articles WHERE id=?',(item['id'],)).fetchone()
-            anime_site.enqueue(db,ready,int(time.time()),int(os.environ.get('ANIME_RETENTION_DAYS','15')))
+            if not editing.edit(item, material, scope, now, research=research, editor=editor, store=store):
+                counts['superseded'] = counts.get('superseded', 0) + 1
+                continue
             counts['processed'] += 1
         except AIError as exc:
             if str(exc)=='AI_models_cooling_down':
                 counts['deferred_until']=record_backoff(db,AIError('AI_HTTP_429',exc.retry_after),int(time.time()))
                 break
             blocked=record_backoff(db,exc,int(time.time()))
-            latest=db.execute('SELECT source_generation FROM anime_articles WHERE id=?',(item['id'],)).fetchone()
-            if not latest or latest[0]!=item.get('source_generation',0):
-                db.rollback()
-                db.execute('DELETE FROM anime_article_research WHERE article_id=?',(item['id'],));db.commit()
-                counts['superseded']=counts.get('superseded',0)+1;continue
+            if not store.current(item):
+                counts['superseded'] = counts.get('superseded', 0) + 1
+                continue
             if not record_processing_failure(db,item['id'],str(exc),now,blocked,item.get('source_generation',0)):
                 db.rollback();counts['superseded']=counts.get('superseded',0)+1;continue
             counts['failed'] += 1
@@ -457,12 +448,19 @@ def process_parallel(db,limit,now,channel='all',workers=3,*,drain=False):
         with closing(worker_connection(path)) as task_db,httpx.Client(
             headers={'User-Agent':'anime-rss/0.1 (+RSS aggregation)'},
             timeout=httpx.Timeout(25,connect=8),follow_redirects=False) as task_client:
+            version = task_db.execute('SELECT source_generation FROM anime_articles WHERE id=?', (identity,)).fetchone()
+            if version is None:
+                return {'processed': 0, 'failed': 0}
             try:return process(task_db,task_client,1,int(time.time()),channel,pending_id=identity)
             except Exception:
                 task_db.rollback()
                 row=task_db.execute('SELECT result FROM anime_articles WHERE id=?',(identity,)).fetchone()
                 if row and row['result'] is None:
-                    record_processing_failure(task_db,identity,'AI_worker_error',int(time.time()));task_db.commit()
+                    recorded = record_processing_failure(task_db, identity, 'AI_worker_error', int(time.time()),
+                                                         expected_generation=version[0])
+                    task_db.commit()
+                    if not recorded:
+                        return {'processed': 0, 'failed': 0}
                 print(json.dumps({'stage':'parallel_worker','article':identity[:12],'error':'AI_worker_error'}))
                 return {'processed':0,'failed':1}
     workers=max(1,min(3,workers))

@@ -57,3 +57,40 @@ class DeliveryError(Exception):
     def __init__(self, reason: str, *, uncertain: bool):
         super().__init__(reason)
         self.uncertain = uncertain
+
+
+class AIError(Exception):
+    """Safe error code, never raw response bodies or credentials."""
+    def __init__(self, code, retry_after=None):
+        super().__init__(code)
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True, slots=True)
+class Edition:
+    content: dict
+    usage: dict
+    model: str
+    evidence: dict | None
+
+
+@dataclass(frozen=True, slots=True)
+class SiteJob:
+    event_id: str
+    article_id: str
+    version: int
+    payload: str
+    attempts: int
+    lease_until: int
+
+
+@dataclass(frozen=True, slots=True)
+class SiteFailure:
+    code: str
+    retry_after: int = 0
+
+    @property
+    def shared(self):
+        return (self.retry_after > 0 or self.code.startswith(('site_HTTP_3', 'site_HTTP_5'))
+                or self.code in {'site_transport_error', 'site_HTTP_401', 'site_HTTP_403',
+                                 'site_HTTP_404', 'site_HTTP_429'})

@@ -9,13 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from .anime_retry import RETRY_SECONDS
-
-
-class AIError(Exception):
-    """Safe error code, never raw response bodies or credentials."""
-    def __init__(self, code, retry_after=None):
-        super().__init__(code)
-        self.retry_after = retry_after
+from .core.domain import AIError
 
 
 def schema(db):

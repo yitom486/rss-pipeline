@@ -4,7 +4,7 @@
 
 科技资讯由 Codex 的 news_refresh 工具发起。codex_agent.py 根据本次会话授权选择来源，组合 FeedReader 和 SQLiteHistory。core.refresh 按配置顺序去重。工作线程只读取公开来源，主线程更新进度和本次任务的候选集合。最终入队时仍需通过原文阅读、来源和预算检查。pipeline.py 在串行锁内组合投递存储与 Telegram 发布器。
 
-动漫和漫展由 anime.py 的命令入口组合各模块。collect 检查采集间隔，注册的来源处理器提取原稿，CollectionStore 在同一事务中保存本次原稿与检查记录。外部来稿继续走带认证的 /feeds/ingest 和既有的整批事务。两条路径共用文章身份与版本规则。work 通过队列选择待编辑记录，保留原有编辑、核查与成品投递。RSS 读取已发布的版本，编辑期间保留上一版。
+动漫和漫展由 anime.py 的命令入口组合各模块。collect 检查采集间隔，注册的来源处理器提取原稿，CollectionStore 在同一事务中保存本次原稿与检查记录。外部来稿继续走带认证的 /feeds/ingest 和既有的整批事务。两条路径共用文章身份与版本规则。work 通过队列选择待编辑记录，组合资料核查、模型编辑和版本存储。网站投递在事务提交后独立执行。RSS 读取已发布的版本，编辑期间保留上一版。
 
 ## 依赖方向
 
@@ -17,9 +17,18 @@
 | core.queue 排序与配额 | QueueIndex | adapters.sqlite_queue |
 | core.translation 分段与完整性检查 | Translator | local_translation.ChatTranslator |
 | core.publishing 选择版本和频道 | FeedOutput | adapters.sqlite_feeds 读取快照，adapters.rss.FileFeeds 写 XML |
+| core.editing 核查、编辑与版本确认 | Researcher、Editor、EditionStore | anime_research.gather、anime.enrich、adapters.sqlite_editions |
+| core.site_delivery 网站投递与重试 | SiteOutbox、SitePublisher | adapters.sqlite_site、adapters.site_http |
 | core.delivery 投递确认与失败处理 | DeliveryStore、Publisher | adapters.sqlite_delivery、adapters.telegram_delivery |
 
-原有 anime.py、pipeline.py 保留兼容入口。ACP 会话、编辑与研究、网站发件箱及 HTTP 认证接口仍沿用现有模块。没有合并科技与动漫数据库，也没有修改网站或上游协议。
+原有 anime.py、pipeline.py 保留兼容入口。ACP 会话、模型输出校验、具体研究工具及 HTTP 认证接口仍沿用现有模块。没有合并科技与动漫数据库，也没有修改网站或上游协议。
+
+## 修订稿与并发投递
+
+1. HTTP 编辑在生成前单独核查，ACP 在一次编辑中取得实际读取的证据。资料查询完成后重新检查原稿版本。若有更新，结束旧任务，避免调用编辑模型。迟到的资料不能替换新版的核查记录。
+2. 模型执行期间不持有写事务。提交时同时比较原稿版本和原有编辑结果，避免旧任务覆盖另一轮已经完成的编辑。成品、ACP 核查记录和网站事件一同提交，写入失败时一同回滚。独立 HTTP 查询缓存可提前提交。
+3. 网站投递先列出事件 ID，再用一条带条件的 UPDATE RETURNING 领取当前事件。领取后释放数据库写锁，使用不可变的事件内容发送。只有租约和尝试次数仍匹配的任务可以写入结果。具体顺序、限流与恢复见 [网站投递说明](ANIME_SITE_PUSH.md)。
+4. 离线故障测试见 tests/test_revision_delivery.py，覆盖核查与编辑中途收到修订、推送任务写入失败、双连接租约接管、目的地限流、断流告警解除和同篇稿件的版本顺序。
 
 ## 可调参数与扩展
 

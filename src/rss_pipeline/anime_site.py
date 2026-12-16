@@ -6,7 +6,6 @@ from contextlib import closing
 from datetime import datetime,timezone
 import getpass
 import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
@@ -14,10 +13,13 @@ import re
 import tempfile
 import time
 from urllib.parse import urlsplit
-from email.utils import parsedate_to_datetime
+from types import SimpleNamespace
 
 import httpx
 from . import anime_retry
+from .adapters.site_http import Website, confirmed, encode
+from .adapters.sqlite_site import SQLiteSiteOutbox
+from .core.site_delivery import dispatch
 
 
 def schema(db):
@@ -132,88 +134,36 @@ def article_status(db,article_id):
 
 
 def wire_payload(row):
-    """Keep the outbox immutable; adapt its snapshot to the configured receiver."""
-    envelope=json.loads(row['payload'])
-    if os.environ.get('ANIME_SITE_WEBHOOK_FORMAT')!='batch_v1':return row['payload'].encode()
-    article=envelope['article']
-    item={**article,'guid':article['id'],'link':article['sourceUrl'],
-          'contentHtml':article['html'],'contentMarkdown':article['markdown'],
-          'eventId':envelope['eventId'],'version':envelope['version']}
-    if item['coverUrl'] is None:item.pop('coverUrl')
-    return json.dumps({'batchId':envelope['eventId'],'items':[item]},ensure_ascii=False,separators=(',',':')).encode()
+    return encode(SimpleNamespace(**dict(row)), os.getenv('ANIME_SITE_WEBHOOK_FORMAT') == 'batch_v1')
 
 
-def valid_ack(ack,row):
-    if not isinstance(ack,dict) or ack.get('ok') is not True:return False
-    if os.environ.get('ANIME_SITE_WEBHOOK_FORMAT')=='batch_v1':
-        return ack.get('batchId')==row['event_id'] and ack.get('received')==1
-    return (ack.get('eventId')==row['event_id'] and ack.get('articleId')=='urn:sha256:'+row['article_id']
-            and ack.get('version')==row['version'])
+def valid_ack(ack, row):
+    return confirmed(ack, SimpleNamespace(**dict(row)), os.getenv('ANIME_SITE_WEBHOOK_FORMAT') == 'batch_v1')
 
 
-def deliver_due(db,client,now,limit=10):
-    target=os.environ.get('ANIME_SITE_WEBHOOK_URL','');token=os.environ.get('ANIME_SITE_WEBHOOK_TOKEN','')
-    report={'delivered':0,'failed':0}
-    if not target:return {**report,'state':'awaiting_configuration'}
-    if not token:return {**report,'state':'missing_authentication'}
-    destination=hashlib.sha256(target.encode()).hexdigest()
-    cooldown=db.execute('SELECT * FROM anime_site_delivery_state WHERE destination_key=?',(destination,)).fetchone()
-    if cooldown and cooldown['blocked_until']>now:return {**report,'state':'destination_cooldown','until':cooldown['blocked_until']}
+def deliver_due(db, client, now, limit=10):
+    from .material import _public_url
+    target = os.getenv('ANIME_SITE_WEBHOOK_URL', '')
+    token = os.getenv('ANIME_SITE_WEBHOOK_TOKEN', '')
+    report = {'delivered': 0, 'failed': 0}
+    if not target:
+        return {**report, 'state': 'awaiting_configuration'}
+    if not token:
+        return {**report, 'state': 'missing_authentication'}
+    store = SQLiteSiteOutbox(db, hashlib.sha256(target.encode()).hexdigest())
+    until = store.blocked_until(now)
+    if until:
+        return {**report, 'state': 'destination_cooldown', 'until': until}
     try:
-        from .material import _public_url
-        if urlsplit(target).scheme!='https':raise ValueError('HTTPS required')
+        if urlsplit(target).scheme != 'https':
+            raise ValueError('HTTPS required')
         _public_url(target)
-    except (ValueError,OSError):return {**report,'state':'invalid_destination'}
-    rows=db.execute('''SELECT * FROM anime_site_outbox WHERE delivered_at IS NULL
-        AND archived_at IS NULL AND attempts<3 AND next_retry<=? AND lease_until<=? AND expires_at>=?
-        ORDER BY CASE WHEN attempts>0 THEN next_retry ELSE created_at END,version LIMIT ?''',(now,now,now,limit)).fetchall()
-    for row in rows:
-        claimed=db.execute('''UPDATE anime_site_outbox SET lease_until=? WHERE event_id=?
-            AND delivered_at IS NULL AND archived_at IS NULL AND attempts<3 AND lease_until<=? AND next_retry<=?''',(now+120,row['event_id'],now,now)).rowcount
-        db.commit()
-        if not claimed:continue
-        raw=wire_payload(row)
-        headers={'Authorization':'Bearer '+token,'Content-Type':'application/json; charset=utf-8',
-                 'Idempotency-Key':row['event_id'],'X-Anime-Timestamp':str(now)}
-        secret=os.environ.get('ANIME_SITE_SIGNING_SECRET','')
-        if secret:headers['X-Anime-Signature']='sha256='+hmac.new(secret.encode(),str(now).encode()+b'.'+raw,hashlib.sha256).hexdigest()
-        error=None;retry_after=0
-        try:
-            with client.stream('POST',target,content=raw,headers=headers,timeout=10,follow_redirects=False) as response:
-                if not 200<=response.status_code<300:
-                    error='site_HTTP_'+str(response.status_code)
-                    value=response.headers.get('Retry-After','')
-                    try:retry_after=int(value) if value.isdigit() else max(0,int(parsedate_to_datetime(value).timestamp()-now))
-                    except (ValueError,TypeError,OverflowError):pass
-                else:
-                    data=bytearray()
-                    for chunk in response.iter_bytes():
-                        data.extend(chunk)
-                        if len(data)>65536:raise ValueError('ack too large')
-                    ack=json.loads(data)
-                    if not valid_ack(ack,row):
-                        raise ValueError('invalid acknowledgement')
-        except httpx.HTTPError:error='site_transport_error'
-        except (ValueError,TypeError):error='site_invalid_ack'
-        if error:
-            failed_at=max(now,int(time.time()))
-            delay=max(anime_retry.RETRY_SECONDS,min(86400,retry_after))
-            exhausted=row['attempts']+1>=anime_retry.MAX_ATTEMPTS
-            db.execute('UPDATE anime_site_outbox SET attempts=attempts+1,next_retry=?,lease_until=0,last_error=?,archived_at=? WHERE event_id=?',
-                       (0 if exhausted else failed_at+delay,error,failed_at if exhausted else None,row['event_id']))
-            anime_retry.record(db,'website_delivery',row['event_id'],row['attempts']+1,error,failed_at)
-            shared=(error=='site_transport_error' or error in ('site_HTTP_401','site_HTTP_403','site_HTTP_404','site_HTTP_429')
-                    or error.startswith('site_HTTP_5') or error.startswith('site_HTTP_3') or retry_after>0)
-            if shared:db.execute('INSERT OR REPLACE INTO anime_site_delivery_state VALUES (?,?,?)',(destination,failed_at+delay,error))
-            report['failed']+=1
-            print(json.dumps({'stage':'website_delivery','eventId':row['event_id'],'error':error}))
-        else:
-            db.execute('UPDATE anime_site_outbox SET attempts=attempts+1,delivered_at=?,lease_until=0,last_error=NULL WHERE event_id=?',(now,row['event_id']))
-            db.execute('DELETE FROM anime_site_delivery_state WHERE destination_key=?',(destination,))
-            report['delivered']+=1
-        db.commit()
-        if error and shared:break  # Task-local bad data must not hold later articles.
-    return report
+    except (ValueError, OSError):
+        return {**report, 'state': 'invalid_destination'}
+    website = Website(client, target, token, os.getenv('ANIME_SITE_SIGNING_SECRET', ''),
+                      os.getenv('ANIME_SITE_WEBHOOK_FORMAT') == 'batch_v1')
+    return dispatch(store, website, lambda: max(now, int(time.time())), limit,
+                    anime_retry.MAX_ATTEMPTS, anime_retry.RETRY_SECONDS)
 
 
 def configure(path,target,token):

@@ -2,7 +2,7 @@
 from collections.abc import Iterable, Sequence
 from typing import Protocol
 
-from .domain import Digest, Source, SourceResult
+from .domain import Digest, Edition, SiteFailure, SiteJob, Source, SourceResult
 
 
 class QueueIndex(Protocol):
@@ -45,3 +45,27 @@ class DeliveryStore(Protocol):
 
 class Publisher(Protocol):
     def send(self, item: Digest) -> int: ...
+
+
+class Researcher(Protocol):
+    def __call__(self, item: dict, material: str) -> dict: ...
+
+
+class Editor(Protocol):
+    def __call__(self, item: dict, material: str, scope: str) -> tuple[dict, dict, str]: ...
+
+
+class EditionStore(Protocol):
+    def current(self, item: dict) -> bool: ...
+    def publish(self, item: dict, edition: Edition, now: int) -> bool: ...
+
+
+class SitePublisher(Protocol):
+    def send(self, job: SiteJob, now: int) -> SiteFailure | None: ...
+
+
+class SiteOutbox(Protocol):
+    def due(self, now: int, limit: int) -> Sequence[str]: ...
+    def claim(self, event_id: str, now: int) -> SiteJob | None: ...
+    def delivered(self, job: SiteJob, now: int) -> bool: ...
+    def failed(self, job: SiteJob, now: int, failure: SiteFailure, delay: int, archive: bool) -> bool: ...

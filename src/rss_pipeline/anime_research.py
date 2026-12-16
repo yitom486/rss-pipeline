@@ -197,8 +197,13 @@ def gather(db, client, item, material, now, fetch):
         bundle['status'] = 'ok'
     elif todo['works'] or todo['queries']:
         bundle['status'] = 'unavailable'
-    db.execute('INSERT OR REPLACE INTO anime_article_research VALUES (?,?,?,?,?,?)',
-               (item['id'],json.dumps(bundle,ensure_ascii=False),model,json.dumps(usage),now,
-                now + (3600 if bundle['status']=='unavailable' else 30*86400)))
+    # A replacement may have arrived while fetching evidence. Never overwrite its cache.
+    generation = item.get('source_generation')
+    db.execute('''INSERT OR REPLACE INTO anime_article_research
+        SELECT ?,?,?,?,?,? WHERE ? IS NULL OR EXISTS (
+            SELECT 1 FROM anime_articles WHERE id=? AND source_generation=?)''',
+        (item['id'], json.dumps(bundle, ensure_ascii=False), model, json.dumps(usage), now,
+         now + (3600 if bundle['status']=='unavailable' else 30*86400),
+         generation, item['id'], generation))
     db.commit()
     return bundle
