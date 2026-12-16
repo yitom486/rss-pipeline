@@ -5,6 +5,9 @@ from pathlib import Path
 import threading
 
 from . import config, db, material, feeds, activity, prompts, diagrams, local_translation
+from .adapters.tech_sources import FeedReader, SQLiteHistory, fetch_workers
+from .core.domain import Source
+from .core.refresh import refresh
 from .clients.codex import AppServer, CodexError
 
 _server = None
@@ -70,6 +73,28 @@ def _validate(spec, args):
             raise ValueError('Invalid integer argument')
 
 
+def _refresh(thread_id, binding, chosen):
+    allowed = binding.get('source_keys')
+    sources = [Source(name, route, limit) for name, route, limit in config.SOURCES
+               if (allowed is None or config.SOURCE_KEYS.get(name) in allowed)
+               and (chosen == 'all' or chosen == config.SOURCE_KEYS.get(name))]
+    reader = FeedReader(feeds.fetch, lambda *args: _progress(thread_id, *args), fetch_workers())
+    history = SQLiteHistory(db.conn) if binding.get('collector') else None
+    results = []
+    for batch in refresh(sources, reader, history):
+        source = batch.source.name
+        if batch.failed:
+            results.append({'source': source, 'error': '此来源当前抓取失败，不能宣称获得最新内容'})
+            continue
+        items = []
+        for story in batch.stories:
+            if history is not None:
+                binding.setdefault('candidates', {}).setdefault(story.url, (source, story.title, story.description))
+            items.append({'title': story.title, 'url': story.url, 'description': story.description})
+        results.append({'source': source, 'items': items})
+    return results
+
+
 def _tool(thread_id, name, args):
     binding = _bindings.get(thread_id)
     if not binding:
@@ -94,34 +119,7 @@ def _tool(thread_id, name, args):
             raise ValueError('Diagram budget reached')
         return diagrams.save(binding, args['title'], args['html'])
     if name == 'news_refresh':
-        results = []
-        seen = set()
-        for source, route, limit in config.SOURCES:
-            if binding.get('source_keys') is not None and config.SOURCE_KEYS.get(source) not in binding['source_keys']:
-                continue
-            chosen = args.get('source', 'all')
-            if chosen != 'all' and chosen != config.SOURCE_KEYS.get(source):
-                continue
-            _progress(thread_id, f'正在获取 {source}')
-            try:
-                rows = feeds.fetch(route, limit)
-                unique_rows = []
-                for row in rows:
-                    if row[1] not in seen:
-                        unique_rows.append(row)
-                        seen.add(row[1])
-                rows = unique_rows
-                if binding.get('collector'):
-                    with db.conn() as c:
-                        rows = [(t,u,d) for t,u,d in rows if not db.url_exists(c, u)]
-                    for title, url, desc in rows:
-                        binding.setdefault('candidates', {}).setdefault(url, (source, title, desc))
-                results.append({'source': source, 'items': [{'title': t, 'url': u, 'description': d} for t,u,d in rows]})
-                _progress(thread_id, f'{source} 已返回 {len(rows)} 条' + ('新资讯' if binding.get('collector') else '资讯'))
-            except Exception:
-                results.append({'source': source, 'error': '此来源当前抓取失败，不能宣称获得最新内容'})
-                _progress(thread_id, f'{source} 获取失败，其他来源继续处理', 'failed')
-        return results
+        return _refresh(thread_id, binding, args.get('source', 'all'))
     if name == 'news_search':
         with db.conn() as c:
             return [dict(r) for r in db.search(c, args['keyword'], args.get('limit', 10))]

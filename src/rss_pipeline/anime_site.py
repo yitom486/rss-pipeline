@@ -30,6 +30,8 @@ def schema(db):
     db.execute('''CREATE TABLE IF NOT EXISTS anime_site_delivery_state (
         destination_key TEXT PRIMARY KEY,blocked_until INTEGER NOT NULL,last_error TEXT)''')
     db.execute('CREATE INDEX IF NOT EXISTS anime_site_due ON anime_site_outbox(delivered_at,next_retry,lease_until)')
+    db.execute('CREATE INDEX IF NOT EXISTS anime_site_article_version ON anime_site_outbox(article_id,version DESC)')
+    db.execute('CREATE INDEX IF NOT EXISTS anime_site_version ON anime_site_outbox(version)')
     if 'archived_at' not in {r[1] for r in db.execute('PRAGMA table_info(anime_site_outbox)')}:
         db.execute('ALTER TABLE anime_site_outbox ADD COLUMN archived_at INTEGER')
 
@@ -54,7 +56,8 @@ def md_url(value):
 
 
 def article_payload(row):
-    from . import anime,anime_media
+    from . import anime_media
+    from .adapters.rss import body_html
     row=dict(row);result=json.loads(row['result']);pictures=anime_media.images(row)
     source=(json.loads(row.get('event_data') or 'null') or {}).get('source_page') or row['url']
     parts=['## 资讯摘要']
@@ -83,7 +86,7 @@ def article_payload(row):
         'title':row['title'] if row.get('language')=='zh' else result['title_zh'],
         'sourceUrl':source,'sourceName':row['source'],'publishedAt':iso(row['published_at']),
         'processedAt':iso(row['processed_at']),'coverUrl':pictures[0]['url'] if pictures else None,
-        'markdown':markdown,'html':anime.body_html(row,video_embeds=True),
+        'markdown':markdown,'html':body_html(row,video_embeds=True),
         'images':[{'url':p['url'],'alt':p.get('alt',''),'role':'cover' if i==0 else 'inline'} for i,p in enumerate(pictures)],
         'references':refs,**({'videos':videos} if videos else {})}
 
@@ -238,7 +241,8 @@ def main():
     parser.add_argument('--limit',type=int,default=20)
     parser.add_argument('--retry-now',action='store_true')
     args=parser.parse_args()
-    from .anime import connect,load_env
+    from .adapters.sqlite_anime import connect
+    from .anime_env import load_env
     load_env(args.env_file)
     if args.command=='configure':
         try:configure(args.env_file,input('Website HTTPS endpoint: ').strip(),getpass.getpass('Website Bearer token（隐藏输入）: '))

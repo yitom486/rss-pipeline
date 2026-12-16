@@ -281,7 +281,8 @@ def main():
     parser.add_argument('--backup-dir',type=Path,default=DEFAULT_BACKUPS)
     parser.add_argument('--file',type=Path)
     args=parser.parse_args()
-    from .anime import connect,load_env
+    from .adapters.sqlite_anime import connect
+    from .anime_env import load_env
     load_env(args.env_file)
     if args.command=='configure-slack':
         try:anime_alerts.prompt_configure(args.env_file)

@@ -52,6 +52,9 @@ def init():
                 if name == 'delivery_status':
                     # Do not flood the user with old unsent rows after migration.
                     c.execute("UPDATE items SET delivery_status=CASE WHEN tg_message_id IS NOT NULL THEN 'sent' ELSE 'legacy' END")
+        c.execute("""CREATE INDEX IF NOT EXISTS idx_delivery_ready ON items(id)
+                     WHERE delivery_status IN ('queued','failed') AND status!='discarded'""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_delivery_sending ON items(id) WHERE delivery_status='sending'")
         c.executescript(ASSISTANT_SCHEMA)
         session_columns = {r['name'] for r in c.execute('PRAGMA table_info(sessions)')}
         if 'model' not in session_columns:

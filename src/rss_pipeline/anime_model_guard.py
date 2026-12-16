@@ -140,7 +140,7 @@ async def relay(reader, writer, client, api_key):
 
 
 async def serve_guard():
-    from .anime import load_env
+    from .anime_env import load_env
     load_env(Path('/root/.config/anime-rss/env'))
     key = os.environ.get('OPENCODE_API_KEY')
     if not key:

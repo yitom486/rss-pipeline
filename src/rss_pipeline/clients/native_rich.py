@@ -65,7 +65,10 @@ def _call(method, **params):
             data = response.json()
         except ValueError:
             raise NativeRichError(f'Telegram {method}: non-JSON response ({response.status_code})', unconfirmed=True) from None
-        if data.get('ok'):
+        if (not isinstance(data, dict) or type(data.get('ok')) is not bool
+                or (data['ok'] and 'result' not in data)):
+            raise NativeRichError(f'Telegram {method}: incomplete receipt', unconfirmed=True)
+        if data['ok']:
             return data['result']
         retry_after = data.get('parameters', {}).get('retry_after')
         if data.get('error_code') == 429 and isinstance(retry_after, (int, float)) and 0 <= retry_after <= 30 and attempt < 2:
@@ -100,7 +103,7 @@ def send_message(content, *, chat_id=None, format='markdown', message_thread_id=
                    rich_message=_content(content, format), message_thread_id=message_thread_id,
                    reply_markup=reply_markup, reply_parameters=reply_parameters)
     if not isinstance(result, dict) or not result.get('rich_message'):
-        raise NativeRichError('Telegram response did not confirm a native rich message')
+        raise NativeRichError('Telegram response did not confirm a native rich message', unconfirmed=True)
     return result
 
 

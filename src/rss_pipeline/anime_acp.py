@@ -652,7 +652,7 @@ def main():
     parser.add_argument('--env-file',type=Path,default=Path('/root/.config/anime-rss/env'))
     parser.add_argument('--socket',type=Path,default=SOCKET)
     args=parser.parse_args()
-    from .anime import load_env
+    from .anime_env import load_env
     load_env(args.env_file)
     if os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'):
         raise SystemExit('AI_ACP_network_isolation_required')

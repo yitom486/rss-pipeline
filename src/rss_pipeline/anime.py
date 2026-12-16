@@ -16,11 +16,10 @@ from pathlib import Path
 import re
 import sqlite3
 import secrets
-import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime, format_datetime
+from email.utils import format_datetime
 from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qs
 from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
@@ -28,23 +27,29 @@ import xml.etree.ElementTree as ET
 import httpx
 
 from .material import ArticleText, _public_url
-from . import anime_sources, local_translation
+from . import local_translation
+from .anime_env import load_env
+from .core import collection
+from .core.articles import describe_change, fingerprint, timestamp
+from .adapters.sqlite_articles import CollectionStore, ingest
+from .adapters.anime_sources import SourceRegistry
 from .news_plan import intake_mode
+from .core.domain import Intake, QueueRequest
+from .adapters import sqlite_queue
+from .adapters.sqlite_anime import connect, prune, worker_connection
+from .adapters.sqlite_feeds import feed_rows
+from .adapters.rss import CONTENT, NEWS, FileFeeds, body_html, render_feed
+from .core.publishing import publish_channels
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
 from . import anime_web, anime_media, anime_ingest, anime_ops, anime_site, anime_retry, anime_rich, anime_names, anime_video
-from .anime_ai import AIError, request_json, schema as ai_schema, cooldown_until, record_backoff
+from .anime_ai import AIError, request_json, cooldown_until, record_backoff
 
 ROOT = Path(__file__).resolve().parents[2]
 ATOM = '{http://www.w3.org/2005/Atom}'
 RSS1 = '{http://purl.org/rss/1.0/}'
 DC = '{http://purl.org/dc/elements/1.1/}'
-CONTENT = 'http://purl.org/rss/1.0/modules/content/'
-NEWS = 'urn:anime-rss:news:1'
-ET.register_namespace('media', anime_media.MEDIA)
-ET.register_namespace('content', CONTENT)
-ET.register_namespace('news',NEWS)
 DEFAULT_SOURCES = [
     {'name': 'Comic Natalie', 'url': 'https://natalie.mu/comic/feed/news', 'channel': 'anime'},
     {'name': 'Anime! Anime!', 'url': 'https://animeanime.jp/rss/index.rdf', 'channel': 'anime'},
@@ -88,31 +93,8 @@ source_type为official表示发行方官方来源；media表示媒体报道，�
 不是逐字全文翻译，但正文必须完整传递原文必要信息，保留原始链接供读者阅读原文。'''+anime_rich.PROMPT
 
 
-def load_env(path: Path):
-    if path.exists():
-        for line in path.read_text().splitlines():
-            if line.strip() and not line.lstrip().startswith('#') and '=' in line:
-                key, value = line.split('=', 1)
-                os.environ.setdefault(key.strip(), value.strip())
-
-
 def clean(value):
     return re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]*>', ' ', value or ''))).strip()
-
-
-def timestamp(value, default_tz=timezone.utc):
-    if not value:
-        return None
-    try:
-        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    except ValueError:
-        try:
-            dt = parsedate_to_datetime(value)
-        except (ValueError, TypeError):
-            return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=default_tz)
-    return int(dt.timestamp())
 
 
 def canonical(base, value):
@@ -224,169 +206,6 @@ def chinajoy_candidates(client, source):
     return out
 
 
-def connect(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=30)
-    db.row_factory = sqlite3.Row
-    db.execute('PRAGMA journal_mode=WAL')
-    db.executescript('''
-        CREATE TABLE IF NOT EXISTS anime_articles (
-          id TEXT PRIMARY KEY, url TEXT UNIQUE NOT NULL, source TEXT NOT NULL,
-          channel TEXT NOT NULL, title TEXT NOT NULL, excerpt TEXT NOT NULL,
-          published_at INTEGER, first_seen INTEGER NOT NULL, material TEXT,
-          input_scope TEXT, result TEXT, model TEXT, processed_at INTEGER,
-          attempts INTEGER NOT NULL DEFAULT 0, next_retry INTEGER NOT NULL DEFAULT 0,
-          last_error TEXT, usage TEXT
-        );
-        CREATE TABLE IF NOT EXISTS anime_source_checks (
-          source TEXT PRIMARY KEY, checked_at INTEGER, status TEXT, candidates INTEGER
-        );
-    ''')
-    columns = {r[1] for r in db.execute('PRAGMA table_info(anime_articles)')}
-    migrations = {'language': "TEXT NOT NULL DEFAULT 'zh'", 'content_hash': 'TEXT',
-                  'event_data': 'TEXT', 'publication_kind': "TEXT NOT NULL DEFAULT 'article'",
-                  'revision': 'INTEGER NOT NULL DEFAULT 1', 'change_note': 'TEXT',
-                  'source_published_at': 'INTEGER', 'source_type': 'TEXT', 'images': "TEXT NOT NULL DEFAULT '[]'", 'media_checked_at':'INTEGER NOT NULL DEFAULT 0',
-                  'intake_mode':"TEXT NOT NULL DEFAULT 'local'", 'upstream_data':'TEXT','upstream_received_at':'INTEGER',
-                  'archived_at':'INTEGER','source_generation':'INTEGER NOT NULL DEFAULT 0','queue_at':'INTEGER'}
-    for column, declaration in migrations.items():
-        if column not in columns:
-            db.execute(f'ALTER TABLE anime_articles ADD COLUMN {column} {declaration}')
-    if 'language' not in columns:
-        db.execute("UPDATE anime_articles SET language='ja' WHERE channel='anime'")
-    db.execute('''CREATE TABLE IF NOT EXISTS anime_article_versions (
-        id TEXT PRIMARY KEY, url TEXT NOT NULL, channel TEXT NOT NULL,
-        published_at INTEGER NOT NULL, first_seen INTEGER NOT NULL,
-        snapshot TEXT NOT NULL, archived_at INTEGER NOT NULL)''')
-    anime_site.schema(db)
-    anime_retry.schema(db)
-    anime_ops.schema(db)
-    anime_ingest.schema(db)
-    if 'upstream_received_at' not in columns:
-        db.execute("""UPDATE anime_articles SET upstream_received_at=(
-            SELECT min(b.received_at) FROM anime_ingest_batches b,json_each(b.receipt,'$.items') i
-            WHERE json_extract(i.value,'$.articleId')=anime_articles.id)
-            WHERE intake_mode='push'""")
-    anime_web.schema(db)
-    ai_schema(db)
-    anime_editorial.schema(db)
-    anime_research.schema(db)
-    db.commit()
-    return db
-
-
-def ingest(db, items, now, retention, commit=True):
-    accepted = 0
-    hybrid = os.getenv('ANIME_INTAKE_MODE') == 'hybrid'
-    for item in items:
-        date = item['published_at']
-        # Unknown/future dates are held back, rather than labelled breaking news.
-        if date is None or date < now - retention * 86400 or date > now + 300:
-            continue
-        language = item.get('language', 'ja' if item['channel'] == 'anime' else 'zh')
-        event_data = json.dumps(item.get('event_data'), ensure_ascii=False, sort_keys=True)
-        if hybrid and 'upstream' not in item and not urlsplit(item['url']).fragment.startswith('title-'):
-            try:
-                item = {**item, 'url': anime_ingest.public_url(item['url'])}
-            except anime_ingest.BatchError:
-                continue
-        # Serialize the read/replace with the incoming batch writer.
-        if not db.in_transaction:
-            db.execute('BEGIN IMMEDIATE')
-        old = db.execute('SELECT * FROM anime_articles WHERE url=?', (item['url'],)).fetchone()
-        # A local refresh must never replace a managed upstream revision.
-        if old and old['intake_mode'] == 'push':
-            continue
-        if (old and old['input_scope'] == 'article' and not item.get('material')
-                and old['title'] == item['title'] and old['excerpt'] == item['excerpt']):
-            # A transient detail fetch failure is not a source-content change.
-            item = {**item, 'material': old['material'], 'input_scope': 'article'}
-        content_hash = fingerprint(item)
-        revision, first_seen, change_note = 1, now, None
-        if old:
-            # Legacy rows have no fingerprint; calculate one without forcing regeneration.
-            previous_hash = old['content_hash'] or fingerprint(dict(old))
-            if previous_hash == content_hash:
-                db.execute('UPDATE anime_articles SET content_hash=?,event_data=? WHERE id=?',
-                           (content_hash, event_data, old['id']))
-                continue
-            # Anime feeds retain original URL dedup; monitor event announcement revisions.
-            if item['channel'] != 'events':
-                continue
-            revision, first_seen = old['revision'] + 1, now
-            change_note = describe_change(dict(old), item)
-            db.execute('INSERT OR IGNORE INTO anime_article_versions VALUES (?,?,?,?,?,?,?)',
-                       (old['id'], old['url'], old['channel'], old['published_at'], old['first_seen'],
-                        json.dumps(dict(old), ensure_ascii=False), now))
-            # A changed announcement is a new RSS entry; retain original source date separately.
-            date = now
-        key = hashlib.sha256((item['url'] if revision == 1 else item['url'] + f'|revision:{revision}').encode()).hexdigest()
-        values = (key, item['url'], item['source'], item['channel'], item['title'], item['excerpt'],
-                  date, first_seen, item.get('material'), item.get('input_scope'), language,
-                  content_hash, event_data, item.get('publication_kind', 'article'), revision,
-                  change_note, item['published_at'] if item.get('publication_kind') != 'discovery' else None,
-                  item.get('source_type', 'media'))
-        if old:
-            # Archive and replace atomically in this transaction; failures retain the last good version.
-            db.execute('DELETE FROM anime_articles WHERE id=?', (old['id'],))
-        db.execute('''INSERT INTO anime_articles
-            (id,url,source,channel,title,excerpt,published_at,first_seen,material,input_scope,
-             language,content_hash,event_data,publication_kind,revision,change_note,source_published_at,source_type)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', values)
-        accepted += 1
-    if commit:db.commit()
-    return accepted
-
-
-def fingerprint(item):
-    event = item.get('event_data')
-    if isinstance(event, str):
-        event = json.loads(event)
-    if event:
-        event = {k: v for k, v in event.items() if k != 'source_page'}
-    # First-observed timestamps and scraped counters never create a revision.
-    payload = {'title': item['title'], 'excerpt': item['excerpt'], 'event': event}
-    if item.get('input_scope') == 'article' and item['channel'] == 'events':
-        payload['material'] = item.get('material')
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-
-
-def describe_change(old, new):
-    before = json.loads(old.get('event_data') or 'null') or {}
-    after = new.get('event_data') or {}
-    changes = []
-    labels = {'start': '开始时间', 'end': '结束时间', 'region': '地区', 'venue': '场馆', 'status': '状态'}
-    for field, label in labels.items():
-        if before.get(field) != after.get(field):
-            left, right = before.get(field), after.get(field)
-            if field in ('start', 'end'):
-                left = datetime.fromtimestamp(left, anime_sources.CN).isoformat() if left else '未注明'
-                right = datetime.fromtimestamp(right, anime_sources.CN).isoformat() if right else '未注明'
-            changes.append(f'{label}：{left or "未注明"} → {right or "未注明"}')
-    if old['title'] != new['title']:
-        changes.append('标题发生变化')
-    return '；'.join(changes) or '来源摘要或正文有更新，详见原始链接'
-
-
-def prune(db, now, retention):
-    cutoff = now - retention * 86400
-    count = db.execute('DELETE FROM anime_articles WHERE first_seen < ? OR published_at < ?',
-                       (cutoff, cutoff)).rowcount
-    count += db.execute('DELETE FROM anime_article_versions WHERE first_seen < ? OR published_at < ?',
-                        (cutoff, cutoff)).rowcount
-    db.execute('DELETE FROM anime_editorial_reviews WHERE article_id NOT IN (SELECT id FROM anime_articles)')
-    db.execute('DELETE FROM anime_article_research WHERE article_id NOT IN (SELECT id FROM anime_articles)')
-    db.execute('DELETE FROM anime_lookup_cache WHERE expires_at<?', (now,))
-    db.execute('DELETE FROM anime_page_cache WHERE expires_at<?', (now,))
-    db.execute('DELETE FROM anime_ingest_batches WHERE received_at<?',(cutoff,))
-    db.execute('DELETE FROM anime_ops_alerts WHERE coalesce(resolved_at,last_seen)<?',(cutoff,))
-    db.execute('DELETE FROM anime_site_outbox WHERE created_at<? OR expires_at<?',(cutoff,now))
-    db.execute('DELETE FROM anime_failure_log WHERE created_at<?',(cutoff,))
-    db.execute('DELETE FROM anime_alert_attempts WHERE created_at<?',(cutoff,))
-    db.commit()
-    return count
-
-
 def clean_reader_text(value):
     value=value.replace('\\r\\n\\r\\n','\n\n').replace('\\n\\n','\n\n')
     return re.sub(r'《([^《》\n]+)》[（(]\s*\1\s*[）)]',r'《\1》',value)
@@ -477,43 +296,8 @@ def enrich(client, item, material, scope):
 
 
 def generation_queue(db, limit, now, channel='all'):
-    if os.environ.get('ANIME_INTAKE_MODE')=='push':
-        return db.execute('''SELECT * FROM anime_articles WHERE intake_mode='push'
-            AND result IS NULL AND archived_at IS NULL AND attempts<3 AND next_retry<=? AND (?='all' OR channel=?)
-            ORDER BY coalesce(queue_at,upstream_received_at,first_seen),id LIMIT ?''',
-            (now,channel,channel,limit)).fetchall()
-    rows = db.execute('''SELECT a.*,coalesce(r.score,0) AS editorial_score
-        FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
-        WHERE a.result IS NULL AND a.archived_at IS NULL AND a.attempts<3 AND a.next_retry<=? AND (?='all' OR a.channel=?)
-        AND (a.intake_mode='push' OR a.channel!='anime' OR (r.decision='publish' AND r.score>=?))
-        ORDER BY a.published_at DESC,editorial_score DESC,a.id''',
-        (now,channel,channel,anime_editorial.MIN_SCORE)).fetchall()
-    if os.getenv('ANIME_INTAKE_MODE') == 'hybrid':
-        pushed = sorted((r for r in rows if r['intake_mode'] == 'push'),
-                        key=lambda r: (r['queue_at'] or r['upstream_received_at'] or r['first_seen'], r['id']))
-        local = [r for r in rows if r['intake_mode'] == 'local']
-        if pushed and limit > 0:
-            reserve = min(len(pushed), max(1, limit // 2))
-            selected = select_candidates(local, limit - reserve, now, channel)
-            return pushed[:limit - len(selected)] + selected
-    return select_candidates(rows, limit, now, channel)
-
-
-def select_candidates(rows, limit, now, channel):
-    if not limit:
-        return []
-    fresh=[r for r in rows if r['channel']=='anime' and r['published_at']>=now-86400]
-    old=[r for r in rows if r['channel']=='anime' and r['published_at']<now-86400]
-    events=[r for r in rows if r['channel']=='events']
-    if channel=='events':
-        return events[:limit]
-    reserved=1 if events and limit>1 else 0
-    selected=fresh[:max(0,limit-reserved)]
-    if len(selected)<limit-reserved:
-        selected+=old[:1]
-    if len(selected)<limit:
-        selected+=events[:1]
-    return selected[:limit]
+    request = QueueRequest(Intake(intake_mode()), limit, now, channel, anime_editorial.MIN_SCORE)
+    return sqlite_queue.SQLiteQueue(db, request).load()
 
 
 def research_get(db,client,url,item):
@@ -527,11 +311,12 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
     blocked=cooldown_until(db,now)
     if blocked:
         return {'processed':0,'failed':0,'deferred_until':blocked}
-    rows=generation_queue(db,limit,now,channel)
     if article_id:
         rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NOT NULL', (article_id,)).fetchall()
     elif pending_id:
         rows = db.execute('SELECT * FROM anime_articles WHERE id=? AND result IS NULL AND archived_at IS NULL AND attempts<3', (pending_id,)).fetchall()
+    else:
+        rows = generation_queue(db, limit, now, channel)
     counts = {'processed': 0, 'failed': 0}
     cms_token = None
     for row in rows:
@@ -659,13 +444,17 @@ def process_parallel(db,limit,now,channel='all',workers=3,*,drain=False):
     """
     blocked=cooldown_until(db,now)
     if blocked:return {'processed':0,'failed':0,'deferred_until':blocked}
-    rows=generation_queue(db,limit,now,channel) if not drain else []
+    def ready_ids(size, at):
+        request = QueueRequest(Intake(intake_mode()), size, at, channel, anime_editorial.MIN_SCORE)
+        return sqlite_queue.SQLiteQueue(db, request).identities()
+
+    ids = ready_ids(limit, now) if not drain else []
     report={'processed':0,'failed':0}
-    if not rows and not drain:return report
+    if not ids and not drain:return report
     path=Path(db.execute('PRAGMA database_list').fetchone()['file'])
     if not str(path) or str(path)=='.':raise ValueError('Parallel processing requires a file database')
     def execute(identity):
-        with closing(connect(path)) as task_db,httpx.Client(
+        with closing(worker_connection(path)) as task_db,httpx.Client(
             headers={'User-Agent':'anime-rss/0.1 (+RSS aggregation)'},
             timeout=httpx.Timeout(25,connect=8),follow_redirects=False) as task_client:
             try:return process(task_db,task_client,1,int(time.time()),channel,pending_id=identity)
@@ -679,13 +468,15 @@ def process_parallel(db,limit,now,channel='all',workers=3,*,drain=False):
     workers=max(1,min(3,workers))
     last_heartbeat=int(time.time())
     with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='anime-editor') as pool:
-        futures={pool.submit(execute,row['id']):row['id'] for row in rows}
+        futures = {pool.submit(execute, key): key for key in ids}
         while True:
             if drain and not cooldown_until(db,int(time.time())):
-                candidates=generation_queue(db,workers*2,int(time.time()),channel)
-                for row in candidates:
-                    if len(futures)>=workers:break
-                    if row['id'] not in futures.values():futures[pool.submit(execute,row['id'])]=row['id']
+                if len(futures) < workers:
+                    for key in ready_ids(workers * 2, int(time.time())):
+                        if len(futures) >= workers:
+                            break
+                        if key not in futures.values():
+                            futures[pool.submit(execute, key)] = key
             if not futures:
                 if drain and not cooldown_until(db,int(time.time())):
                     next_ready=db.execute('''SELECT min(next_retry) FROM anime_articles WHERE result IS NULL
@@ -733,156 +524,8 @@ def refresh_media(db,client,limit):
     return counts
 
 
-def body_html(row,*,video_embeds=True):
-    row = dict(row)
-    result = json.loads(row['result'])
-    if result.get('body_blocks'):return anime_rich.render(row,video_embeds=video_embeds)[1]
-    e = html.escape
-    parts = ['<h2>资讯摘要</h2>']
-    if row.get('change_note'):
-        parts.append('<p><strong>资料更新：</strong>' + e(row['change_note']) + '</p>')
-    if row['input_scope'] == 'event_listing':
-        parts.append('<p><strong>第三方活动聚合线索，待主办方核实。</strong>时间为本服务收录时间，不代表主办方刚刚官宣。具体安排以主办方最新公告为准。</p>')
-        event = json.loads(row.get('event_data') or 'null') or {}
-        for key, name in [('start', '活动开始（北京时间）'), ('end', '活动结束（北京时间）'),
-                          ('region', '地区'), ('venue', '场馆'), ('status', '聚合站状态')]:
-            value = event.get(key)
-            if value:
-                if key in ('start', 'end'):
-                    value = datetime.fromtimestamp(value, anime_sources.CN).strftime('%Y-%m-%d %H:%M')
-                parts.append('<p>' + name + '：' + e(str(value)) + '</p>')
-        if event.get('note'):
-            parts.append('<p>资料提示：' + e(event['note']) + '</p>')
-    def paragraphs(value):
-        return ['<p>'+e(p.strip())+'</p>' for p in re.split(r'\n\s*\n',value) if p.strip()]
-    pictures=anime_media.images(row)
-    def picture(image):
-        caption=image.get('alt') or '原报道配图'
-        if re.search(r'\.(?:png|jpe?g|webp|gif)$',caption,re.I):caption='原报道配图'
-        return ('<figure><img src="'+e(image['url'],quote=True)+'" alt="'+e(image.get('alt',''),quote=True)
-                +'" loading="lazy" referrerpolicy="no-referrer" style="max-width:100%;height:auto" />'
-                +'<figcaption>'+e(caption)+' · 来源：<a href="'
-                +e(row['url'],quote=True)+'">'+e(row['source'])+'</a></figcaption></figure>')
-    if pictures:parts.append(picture(pictures[0]))
-    parts += paragraphs(result['summary'])
-    parts.extend(picture(image) for image in pictures[1:])
-    parts.extend(anime_video.render(video,embed=video_embeds)[1] for video in anime_video.candidates(row))
-    background = result.get('background','').strip()
-    if background in ('来源未提供更多背景','来源未提供更多背景。'):
-        background = ''
-    analysis = result.get('analysis','').strip()
-    if background or analysis:
-        parts.append('<h2>背景与解读</h2>')
-        parts += paragraphs(background) + paragraphs(analysis)
-    if row['input_scope'] == 'feed_excerpt':
-        if result.get('references'):
-            parts.append('<p>资料范围：原始报道仅取得摘要，未读取原报道全文；补充核对的公开资料列于文末。</p>')
-        else:
-            parts.append('<p>资料范围：仅取得来源摘要，未读取全文。</p>')
-    parts.append('<p>原始标题：' + e(row['title']) + '</p>')
-    if row['channel'] == 'anime':
-        parts.append('<p>来源性质：' + ('发行方官方公告' if row.get('source_type') == 'official' else '媒体报道') + '。</p>')
-    if row.get('publication_kind') == 'date_only':
-        parts.append('<p>来源只标注发布日期，未提供精确发布时间。</p>')
-    event = json.loads(row.get('event_data') or 'null') or {}
-    source_link = event.get('source_page') or row['url']
-    parts.append('<p>来源：<a href="' + e(source_link, quote=True) + '">' + e(row['source']) + '</a></p>')
-    references = result.get('references') or []
-    if references:
-        parts.append('<h3>参考资料</h3><ul>')
-        for ref in references:
-            url = ref.get('url') or ''
-            if urlsplit(url).scheme not in ('http','https'):
-                continue
-            label = ref.get('title') or ('常用译名参考（社区资料）' if ref.get('authority')=='community' else '补充资料')
-            if ref.get('access') == 'search_excerpt':
-                label += '（检索摘要）'
-            parts.append('<li><a href="'+e(url,quote=True)+'">'+e(label)+'</a></li>')
-        parts.append('</ul>')
-    return ''.join(parts)
-
-
-def xml_text(value):
-    # XML 1.0 prohibits control characters even inside escaped text.
-    return ''.join(c for c in str(value) if c in '\t\n\r' or 0x20 <= ord(c) <= 0xD7FF
-                   or 0xE000 <= ord(c) <= 0xFFFD or 0x10000 <= ord(c) <= 0x10FFFF)
-
-
-def render_feed(rows, channel, base, retention=15):
-    root = ET.Element('rss', version='2.0')
-    feed = ET.SubElement(root, 'channel')
-    names = {'anime': '日本动漫资讯', 'events': '国内漫展资讯', 'all': '动漫与漫展资讯'}
-    def add(parent, tag, text):
-        ET.SubElement(parent, tag).text = xml_text(text)
-    add(feed, 'title', names[channel])
-    add(feed, 'link', base + '/' + channel + '.xml')
-    add(feed, 'description', f'动漫资讯摘要、背景与解读；保留最近{retention}天，附原始来源与参考资料。')
-    add(feed, 'language', 'zh-CN')
-    add(feed, 'ttl', '60' if channel == 'events' else '15')
-    selected = [r for r in rows if channel == 'all' or r['channel'] == channel]
-    if selected:
-        add(feed, 'lastBuildDate', format_datetime(datetime.fromtimestamp(
-            max(r['processed_at'] for r in selected), timezone.utc)))
-    for row in selected:
-        item = ET.SubElement(feed, 'item')
-        result = json.loads(row['result'])
-        title = row['title'] if dict(row).get('language') == 'zh' else result['title_zh']
-        add(item, 'title', ('【资料更新】' if dict(row).get('revision', 1) > 1 else '') + title)
-        event = json.loads(dict(row).get('event_data') or 'null') or {}
-        add(item, 'link', event.get('source_page') or row['url'])
-        guid = ET.SubElement(item, 'guid', isPermaLink='false')
-        guid.text = 'urn:sha256:' + row['id']
-        if dict(row).get('delivery_version') is not None:add(item,'{'+NEWS+'}version',row['delivery_version'])
-        add(item, 'pubDate', format_datetime(datetime.fromtimestamp(row['published_at'], timezone.utc)))
-        add(item, 'category', row['channel'])
-        for index,image in enumerate(anime_media.images(row)):
-            if index==0:
-                ET.SubElement(item,'{'+anime_media.MEDIA+'}thumbnail',url=image['url'])
-            media=ET.SubElement(item,'{'+anime_media.MEDIA+'}content',url=image['url'],medium='image')
-            if urlsplit(image['url']).path.lower().endswith('.svg'):
-                media.set('type','image/svg+xml')
-            if image.get('alt'):add(media,'{'+anime_media.MEDIA+'}description',image['alt'])
-            add(media,'{'+anime_media.MEDIA+'}credit',row['source'])
-        body = body_html(row)
-        # Readers that only implement RSS description must also show the AI sections.
-        add(item, 'description', body)
-        add(item, '{' + CONTENT + '}encoded', body)
-    return ET.tostring(root, encoding='utf-8', xml_declaration=True)
-
-
-def atomic_write(path, data):
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name)
-    try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(data)
-        os.chmod(temp, 0o644)
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
-
-
 def publish(db, output, base, now, retention):
-    output.mkdir(parents=True, exist_ok=True)
-    rows = feed_rows(db, now, retention)
-    for channel in ('all', 'anime', 'events'):
-        atomic_write(output / (channel + '.xml'), render_feed(rows, channel, base, retention))
-    return len(rows)
-
-
-def feed_rows(db, now, retention):
-    cutoff = now - retention * 86400
-    rows = [dict(r) for r in db.execute('''SELECT * FROM anime_articles WHERE result IS NOT NULL
-        AND first_seen >= ? AND published_at >= ?''', (cutoff, cutoff))]
-    for row in db.execute('''SELECT snapshot FROM anime_article_versions
-        WHERE first_seen >= ? AND published_at >= ?''', (cutoff, cutoff)):
-        old = json.loads(row['snapshot'])
-        if old.get('result') and old['id'] not in {r['id'] for r in rows}:
-            rows.append(old)
-    versions={r[0]:r[1] for r in db.execute('SELECT article_id,max(version) FROM anime_site_outbox GROUP BY article_id')}
-    for row in rows:
-        if row['id'] in versions:row['delivery_version']=versions[row['id']]
-    return sorted(rows, key=lambda r: (r['published_at'], r['id']), reverse=True)
+    return publish_channels(feed_rows(db, now, retention), FileFeeds(output, base, retention))
 
 
 def make_handler(db_path, base, retention):
@@ -927,7 +570,7 @@ def make_handler(db_path, base, retention):
             except (ValueError,RecursionError,TimeoutError,OSError):
                 return self.reply_json(400,{'error':'invalid_json_or_incomplete_body'})
             try:
-                with connect(db_path) as db:
+                with closing(connect(db_path)) as db:
                     receipt=anime_ingest.accept(db,payload,int(time.time()),retention)
             except anime_ingest.BatchError as exc:
                 return self.reply_json(exc.status,{'error':str(exc)})
@@ -946,7 +589,7 @@ def make_handler(db_path, base, retention):
                 if path.endswith('/status') and (len(query.get('batchId',[]))!=1 or not 0<len(query['batchId'][0])<=200):
                     return self.reply_json(422,{'error':'one_batchId_is_required'})
                 try:
-                    with sqlite3.connect(db_path.resolve().as_uri()+'?mode=ro',uri=True) as db:
+                    with closing(sqlite3.connect(db_path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
                         db.row_factory=sqlite3.Row
                         db.execute('BEGIN')
                         now=int(time.time())
@@ -962,10 +605,11 @@ def make_handler(db_path, base, retention):
             elif path in ('/feeds/all.xml', '/feeds/anime.xml', '/feeds/events.xml'):
                 try:
                     # One connection per request; readers never create schema or write.
-                    with sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True) as db:
+                    channel = path.split('/')[-1][:-4]
+                    with closing(sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
                         db.row_factory = sqlite3.Row
-                        rows = feed_rows(db, int(time.time()), retention)
-                    body = render_feed(rows, path.split('/')[-1][:-4], base, retention)
+                        rows = feed_rows(db, int(time.time()), retention, channel)
+                    body = render_feed(rows, channel, base, retention)
                 except sqlite3.Error:
                     self.send_error(503, 'Feed database unavailable')
                     return
@@ -1024,51 +668,17 @@ def hydrate_chinajoy(client, items, now, retention):
             continue
 
 
-def collect(db, client, sources, now, retention, force=False):
-    added, checks = 0, []
-    for source in sources:
-        interval = 12 * 3600 if source['channel'] == 'events' else 15 * 60
-        previous = db.execute('SELECT * FROM anime_source_checks WHERE source=?', (source['name'],)).fetchone()
-        if previous and not force:
-            if previous['status'] not in ('ok', 'stale', 'empty_feed'):
-                interval = min(interval, 3600)
-            # The timer randomizes each start by 0-30s. A slightly earlier next
-            # start must not turn a fifteen-minute source into a thirty-minute one.
-            tolerance = 45 if source['channel'] == 'anime' and interval == 900 else 0
-            if previous['checked_at'] + interval - tolerance > now:
-                checks.append({'source': source['name'], 'status': 'not_due',
-                               'next_check': previous['checked_at'] + interval})
-                continue
-        try:
-            kind = source.get('kind', 'rss')
-            if kind == 'chinajoy':
-                items = chinajoy_candidates(client, source)
-                hydrate_chinajoy(client, items, now, retention)
-            elif kind in ('yunmanzhan', 'gxdm', 'comiday'):
-                data = cached_get(db,client,source['url'],ttl=0 if force else 600,now=now)
-                items = getattr(anime_sources, kind)(data, source, now)
-                for page in anime_sources.next_pages(data, source):
-                    items.extend(getattr(anime_sources, kind)(cached_get(db,client,page,ttl=0 if force else 600,now=now), {**source, 'url': page}, now))
-            elif kind in ('aniplex', 'animehack', 'mantan'):
-                items = getattr(anime_jp_sources, kind)(cached_get(db,client,source['url'],ttl=0 if force else 600,now=now), source, now)
-            elif kind == 'rss':
-                items = parse_feed(cached_get(db,client,source['url'],ttl=0 if force else 600,now=now), source)
-            else:
-                raise ValueError('Unknown source kind')
-            status = 'ok' if items else 'empty_feed'
-            if items and all(i['published_at'] is None or i['published_at'] < now - retention * 86400 for i in items):
-                status = 'stale'
-            added += ingest(db, items, now, retention)
-            count = len(items)
-        except (httpx.HTTPError, ValueError, ET.ParseError, OSError) as exc:
-            status = (str(exc) if isinstance(exc,anime_web.SourceUnavailable) else 'HTTP_' + str(exc.response.status_code) if isinstance(exc, httpx.HTTPStatusError)
-                      else type(exc).__name__)
-            count = 0
-        db.execute('INSERT OR REPLACE INTO anime_source_checks VALUES (?,?,?,?)',
-                   (source['name'], now, status, count))
-        db.commit()
-        checks.append({'source': source['name'], 'status': status, 'candidates': count})
-    return added, checks
+def collect(db, client, sources, now, retention, force=False, *, plugins=None):
+    def get(url):
+        return cached_get(db, client, url, ttl=0 if force else 600, now=now)
+
+    def chinajoy(source):
+        items = chinajoy_candidates(client, source)
+        hydrate_chinajoy(client, items, now, retention)
+        return items
+
+    reader = SourceRegistry(get, parse_feed, chinajoy, now, plugins)
+    return collection.collect(sources, reader, CollectionStore(db), now, retention, force)
 
 
 def main():
@@ -1120,7 +730,7 @@ def main():
             except BlockingIOError:
                 print(json.dumps({'skipped':'already_running','stage':kind}))
                 return
-        with connect(args.db) as db, httpx.Client(
+        with closing(connect(args.db)) as db, httpx.Client(
             headers={'User-Agent': 'anime-rss/0.1 (+RSS aggregation)'},
             timeout=httpx.Timeout(25, connect=8), follow_redirects=False
         ) as client:

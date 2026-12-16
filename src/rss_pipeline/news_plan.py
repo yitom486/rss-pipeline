@@ -5,11 +5,13 @@ import os
 from pathlib import Path
 
 from . import local_translation
+from .core.domain import Intake
+from .adapters.tech_sources import fetch_workers
 
 
 def intake_mode():
     mode = os.getenv('ANIME_INTAKE_MODE', 'local')
-    if mode not in ('push', 'local', 'hybrid'):
+    if mode not in Intake:
         raise ValueError('ANIME_INTAKE_MODE must be push, local or hybrid')
     return mode
 
@@ -21,7 +23,7 @@ def preview(channel):
         raise ValueError('invalid translation settings') from None
     result = {'channel': channel, 'translation': 'loopback' if draft else 'off'}
     if channel == 'tech':
-        return dict(result, collector='codex', publisher='telegram',
+        return dict(result, collector='codex', publisher='telegram', fetchWorkers=fetch_workers(),
                     telegramConfigured=bool(os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID')))
     mode = intake_mode()
     backend = os.getenv('ANIME_AI_BACKEND', 'http')
@@ -41,7 +43,7 @@ def main():
     if args.env_file:
         if not args.env_file.is_file():
             parser.error('missing configuration file')
-        from .anime import load_env
+        from .anime_env import load_env
         load_env(args.env_file)
     try:
         print(json.dumps(preview(args.channel), indent=2))
