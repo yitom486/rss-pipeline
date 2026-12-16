@@ -133,7 +133,10 @@ def metrics(db,now):
     monitor=db.execute('SELECT * FROM anime_ops_monitor WHERE id=1').fetchone()
     alerts=[dict(r) for r in db.execute('SELECT key,severity,first_seen,last_seen,detail FROM anime_ops_alerts WHERE resolved_at IS NULL')]
     for alert in alerts:alert['detail']=json.loads(alert['detail'])
-    return {'websiteDelivery':anime_site.status(db,now),'checkedAt':now,'intakeMode':mode,'aiBackend':os.environ.get('ANIME_AI_BACKEND','http'),
+    last_batch = db.execute('SELECT max(received_at) FROM anime_ingest_batches').fetchone()[0]
+    last_check = db.execute("SELECT max(checked_at) FROM anime_source_checks WHERE status='ok'").fetchone()[0]
+    return {'lastBatchAt':last_batch, 'lastSuccessfulCollectionAt':last_check,
+            'websiteDelivery':anime_site.status(db,now),'checkedAt':now,'intakeMode':mode,'aiBackend':os.environ.get('ANIME_AI_BACKEND','http'),
         'queue':{'pending':queue['total'],'retrying':queue['errors'] or 0,'archived':archived,
                  'oldestReceivedAt':queue['oldest'],'oldestAgeSeconds':max(0,now-queue['oldest']) if queue['oldest'] is not None else 0},
         'worker':dict(worker) if worker else None,
@@ -147,6 +150,16 @@ def metrics(db,now):
 
 def evaluate(snapshot,now,observed_since):
     problems={};q=snapshot['queue']
+    mode = snapshot.get('intakeMode')
+    for modes, field, key in (
+        (('push', 'hybrid'), 'lastBatchAt', 'upstream_stale'),
+        (('local', 'hybrid'), 'lastSuccessfulCollectionAt', 'collection_stale'),
+    ):
+        if mode in modes and field in snapshot:
+            last = snapshot[field]
+            age = now - (last if last is not None else observed_since)
+            if age >= 86400:
+                problems[key] = ('warning', {'lastActivityAt': last})
     if q['pending']>=100 or (q['pending'] and q['oldestAgeSeconds']>=3600):
         problems['queue_backlog']=('critical' if q['oldestAgeSeconds']>=21600 else 'warning',q)
     if q['retrying']>=3:problems['processing_failures']=('warning',{'retrying':q['retrying']})

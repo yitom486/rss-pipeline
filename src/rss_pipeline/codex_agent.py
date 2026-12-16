@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import threading
 
-from . import config, db, material, feeds, activity, prompts, diagrams
+from . import config, db, material, feeds, activity, prompts, diagrams, local_translation
 from .clients.codex import AppServer, CodexError
 
 _server = None
@@ -148,7 +148,10 @@ def _tool(thread_id, name, args):
         if text.startswith('（'):
             _progress(thread_id, '未取得完整原文，将明确标注资料限制', 'failed')
         binding.setdefault('read_urls', {})[args['url']] = text
-        return {'source_url': args['url'], 'material': text}
+        result = {'source_url': args['url'], 'material': text}
+        if binding.get('collector') and candidate and not text.startswith('（'):
+            result.update(local_translation.draft('tech', text))
+        return result
     if name == 'news_queue_digest':
         with _queue_lock:
             return _queue_digest(binding, args)

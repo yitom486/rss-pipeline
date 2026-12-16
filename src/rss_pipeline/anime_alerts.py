@@ -12,6 +12,8 @@ import httpx
 
 SLACK_HOSTS={'hooks.slack.com','hooks.slack-gov.com'}
 LABELS={'queue_backlog':'资讯处理积压','processing_failures':'处理任务等待重试',
+        'upstream_stale':'上游已超过 24 小时没有新批次',
+        'collection_stale':'主机已超过 24 小时没有成功采集',
         'archived_failures':'处理失败已归档，等待排查',
         'worker_stale':'后台处理长时间未活动','worker_failed':'后台处理任务失败',
         'backup_stale':'数据库备份未按时完成','backup_failed':'数据库备份失败',

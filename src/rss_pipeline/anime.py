@@ -28,7 +28,8 @@ import xml.etree.ElementTree as ET
 import httpx
 
 from .material import ArticleText, _public_url
-from . import anime_sources
+from . import anime_sources, local_translation
+from .news_plan import intake_mode
 from . import anime_editorial
 from . import anime_jp_sources
 from . import anime_research
@@ -276,6 +277,7 @@ def connect(path):
 
 def ingest(db, items, now, retention, commit=True):
     accepted = 0
+    hybrid = os.getenv('ANIME_INTAKE_MODE') == 'hybrid'
     for item in items:
         date = item['published_at']
         # Unknown/future dates are held back, rather than labelled breaking news.
@@ -283,7 +285,18 @@ def ingest(db, items, now, retention, commit=True):
             continue
         language = item.get('language', 'ja' if item['channel'] == 'anime' else 'zh')
         event_data = json.dumps(item.get('event_data'), ensure_ascii=False, sort_keys=True)
+        if hybrid and 'upstream' not in item and not urlsplit(item['url']).fragment.startswith('title-'):
+            try:
+                item = {**item, 'url': anime_ingest.public_url(item['url'])}
+            except anime_ingest.BatchError:
+                continue
+        # Serialize the read/replace with the incoming batch writer.
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
         old = db.execute('SELECT * FROM anime_articles WHERE url=?', (item['url'],)).fetchone()
+        # A local refresh must never replace a managed upstream revision.
+        if old and old['intake_mode'] == 'push':
+            continue
         if (old and old['input_scope'] == 'article' and not item.get('material')
                 and old['title'] == item['title'] and old['excerpt'] == item['excerpt']):
             # A transient detail fetch failure is not a source-content change.
@@ -396,6 +409,7 @@ def enrich(client, item, material, scope):
         upstream=json.loads(item['upstream_data'])
         payload['upstream_hints']={'titleHintZh':upstream.get('titleHintZh'),'tags':upstream.get('tags',[])}
         payload['content_status']=upstream.get('contentStatus') or ('excerpt' if scope=='feed_excerpt' else 'unknown')
+    payload.update(local_translation.draft('anime', material or '', payload['language']))
     result, usage, model = request_json(client, PROMPT, payload, 'ses_anime_' + item['id'][:24], 18000)
     if os.environ.get('ANIME_AI_BACKEND')=='acp':
         # Only broker-observed completed webfetch results can extend the evidence set.
@@ -471,10 +485,23 @@ def generation_queue(db, limit, now, channel='all'):
     rows = db.execute('''SELECT a.*,coalesce(r.score,0) AS editorial_score
         FROM anime_articles a LEFT JOIN anime_editorial_reviews r ON r.article_id=a.id
         WHERE a.result IS NULL AND a.archived_at IS NULL AND a.attempts<3 AND a.next_retry<=? AND (?='all' OR a.channel=?)
-        AND (?!='push' OR a.intake_mode='push')
         AND (a.intake_mode='push' OR a.channel!='anime' OR (r.decision='publish' AND r.score>=?))
         ORDER BY a.published_at DESC,editorial_score DESC,a.id''',
-        (now,channel,channel,os.environ.get('ANIME_INTAKE_MODE','local'),anime_editorial.MIN_SCORE)).fetchall()
+        (now,channel,channel,anime_editorial.MIN_SCORE)).fetchall()
+    if os.getenv('ANIME_INTAKE_MODE') == 'hybrid':
+        pushed = sorted((r for r in rows if r['intake_mode'] == 'push'),
+                        key=lambda r: (r['queue_at'] or r['upstream_received_at'] or r['first_seen'], r['id']))
+        local = [r for r in rows if r['intake_mode'] == 'local']
+        if pushed and limit > 0:
+            reserve = min(len(pushed), max(1, limit // 2))
+            selected = select_candidates(local, limit - reserve, now, channel)
+            return pushed[:limit - len(selected)] + selected
+    return select_candidates(rows, limit, now, channel)
+
+
+def select_candidates(rows, limit, now, channel):
+    if not limit:
+        return []
     fresh=[r for r in rows if r['channel']=='anime' and r['published_at']>=now-86400]
     old=[r for r in rows if r['channel']=='anime' and r['published_at']<now-86400]
     events=[r for r in rows if r['channel']=='events']
@@ -534,7 +561,7 @@ def process(db, client, limit, now, channel='all', article_id=None, *, pending_i
                 else:
                     raw = cached_get(db,client,item['url'])
                     media=anime_media.extract(raw,item['url'],item['source'])
-                    db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=?',(json.dumps(media,ensure_ascii=False),int(time.time()),item['id']))
+                    db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=? AND intake_mode=\'local\'',(json.dumps(media,ensure_ascii=False),int(time.time()),item['id']))
                     db.commit()
                     parser = ArticleText(item['url'])
                     parser.feed(raw.decode('utf-8', errors='replace'))
@@ -690,18 +717,18 @@ def process_parallel(db,limit,now,channel='all',workers=3,*,drain=False):
 
 def refresh_media(db,client,limit):
     counts={'updated':0,'failed':0}
-    rows=db.execute("SELECT * FROM anime_articles WHERE result IS NOT NULL AND images='[]' AND media_checked_at<? ORDER BY published_at DESC LIMIT ?",(int(time.time())-7*86400,limit)).fetchall()
+    rows=db.execute("SELECT * FROM anime_articles WHERE intake_mode='local' AND result IS NOT NULL AND images='[]' AND media_checked_at<? ORDER BY published_at DESC LIMIT ?",(int(time.time())-7*86400,limit)).fetchall()
     for row in rows:
         try:
             raw=cached_get(db,client,row['url'])
             pictures=anime_media.extract(raw,row['url'],row['source'])
-            db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=?',(json.dumps(pictures,ensure_ascii=False),int(time.time()),row['id']))
+            db.execute('UPDATE anime_articles SET images=?,media_checked_at=? WHERE id=? AND intake_mode=\'local\'',(json.dumps(pictures,ensure_ascii=False),int(time.time()),row['id']))
             db.commit()
             counts['updated']+=bool(pictures)
         except (ValueError,httpx.HTTPError,OSError):
             counts['failed']+=1
             # Keep retries bounded independently of the inference queue.
-            db.execute('UPDATE anime_articles SET media_checked_at=? WHERE id=?',(int(time.time())-7*86400+3600,row['id']))
+            db.execute('UPDATE anime_articles SET media_checked_at=? WHERE id=? AND intake_mode=\'local\'',(int(time.time())-7*86400+3600,row['id']))
             db.commit()
     return counts
 
@@ -1070,7 +1097,11 @@ def main():
     if args.command=='requeue' and not args.article_id:parser.error('requeue requires --article-id')
     load_env(args.env_file)
     retention = int(os.environ.get('ANIME_RETENTION_DAYS', '15'))
-    if os.environ.get('ANIME_INTAKE_MODE')=='push' and args.command in ('collect','run','media'):
+    try:
+        mode = intake_mode()
+    except ValueError as exc:
+        parser.error(str(exc))
+    if mode == 'push' and args.command in ('collect','run','media'):
         parser.error('Push intake is enabled: receive /feeds/ingest batches and use work; local collection is disabled')
     if not 1 <= retention <= 365 or not 0 <= args.limit <= 20 or not 1 <= args.review_limit <= 30:
         parser.error('retention: 1-365 days; generation limit: 0-20; editorial batch: 1-30')
@@ -1133,15 +1164,15 @@ def main():
                         parser.error('--file is required for import-feed')
                     source = {'name': args.source_name, 'channel': args.channel, 'url': base + '/'}
                     report['added'] = ingest(db, parse_feed(args.file.read_bytes(), source), now, retention)
-                parallel=args.command=='work' and os.environ.get('ANIME_INTAKE_MODE')=='push'
+                parallel=args.command=='work' and mode=='push'
                 if parallel:
                     report.update(process_parallel(db,args.limit,int(time.time()),args.process_channel,
                         int(os.environ.get('ANIME_CONCURRENCY','3')),drain=args.drain))
-                elif args.command=='work':
+                elif args.command=='work' and mode=='local':
                     first=process(db,client,min(1,args.limit),int(time.time()),args.process_channel)
                     report.update(first)
                 if (args.command in ('run', 'work', 'review') and args.process_channel in ('all', 'anime')
-                        and os.environ.get('ANIME_INTAKE_MODE')!='push'
+                        and mode!='push'
                         and (args.command!='work' or report.get('processed',0)+report.get('failed',0)<args.limit)):
                     report['editorial'] = anime_editorial.review(db, client, now, args.review_limit)
                 if args.command in ('run','work') and not parallel:
