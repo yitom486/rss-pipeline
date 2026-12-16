@@ -13,6 +13,7 @@ import threading
 import time
 
 from .. import config, prompts, activity
+from . import acp_bridge
 
 
 class CodexError(RuntimeError):
@@ -36,16 +37,18 @@ class AppServer:
                    '-c', 'features.plugins=false', '-c', 'features.multi_agent=false',
                    '-c', 'features.browser_use=false', '-c', 'features.computer_use=false']
         env = {k: v for k, v in os.environ.items()
-               if k not in ('TELEGRAM_BOT_TOKEN', 'DEEPSEEK_API_KEY', 'GITHUB_ACCESS_TOKEN')}
-        self.process = process or subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+               if not k.startswith(('TELEGRAM_', 'ANIME_', 'OPENCODE_', 'BUN_OPTIONS'))
+               and k not in ('DEEPSEEK_API_KEY', 'GITHUB_ACCESS_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN')}
+        self.process = process or subprocess.Popen(acp_bridge.command('tech', command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                    stderr=subprocess.DEVNULL, text=True, bufsize=1,
                                                    cwd=config.CODEX_CWD, env=env)
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
         try:
-            self.request('initialize', {'clientInfo': {'name': 'personal_news_assistant',
+            initialized = self.request('initialize', {'clientInfo': {'name': 'personal_news_assistant',
                          'title': 'Personal News Assistant', 'version': '0.2.0'},
                          'capabilities': {'experimentalApi': True}})
+            self.sdk_version = initialized.get('newsSdk')
             self._write({'method': 'initialized'})
         except Exception:
             self.close()
@@ -238,6 +241,11 @@ class AppServer:
                 elif method == 'turn/completed':
                     if data['turn']['id'] != turn_id:
                         continue
+                    spend = data.get('newsTurnSpend')
+                    if emit_activity and isinstance(spend, dict):
+                        yield activity.event('token_usage',
+                            f"本轮未缓存输入 {spend['uncachedInputTokens']}，缓存读取 {spend['cachedReadTokens']}，"
+                            f"输出 {spend['outputTokens']} tokens（含推理）")
                     status = data['turn']['status']
                     completed = True
                     if status == 'interrupted' and interrupted_at is not None:

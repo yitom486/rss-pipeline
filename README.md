@@ -1,5 +1,7 @@
 # 个人资讯助手
 
+开发版的科技 Codex 和动漫 OpenCode 2 默认通过 Bun 加载 `@yitom/acp-client@0.4.9`。两个频道可独立切换回直连，见[模型接入与检查](NEWS_ARCHITECTURE.md#模型接入与检查)。动漫 HTTP 后端和本地翻译初稿的配置保持独立。
+
 [架构、扩展入口与离线基准](NEWS_ARCHITECTURE.md)介绍来源、队列、翻译和发布模块。
 
 [采集模式、本地翻译和只读配置预览](FLEXIBLE_NEWS.md)支持主机采集、外部来稿和混合采集。科技与动漫可分别开启翻译初稿，默认关闭。
@@ -75,6 +77,7 @@ flowchart TD
 
 ```bash
 uv sync
+(cd sidecars/acp && bun install --frozen-lockfile --ignore-scripts)
 uv run pytest
 uv run python scripts/check_codex_protocol.py
 ```

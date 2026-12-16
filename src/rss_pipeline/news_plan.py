@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from . import local_translation
+from .clients import acp_bridge
 from .core.domain import Intake
 from .adapters.tech_sources import fetch_workers
 
@@ -23,12 +24,14 @@ def preview(channel):
         raise ValueError('invalid translation settings') from None
     result = {'channel': channel, 'translation': 'loopback' if draft else 'off'}
     if channel == 'tech':
-        return dict(result, collector='codex', publisher='telegram', fetchWorkers=fetch_workers(),
+        return dict(result, agent=acp_bridge.preview('tech'), collector='codex', publisher='telegram', fetchWorkers=fetch_workers(),
                     telegramConfigured=bool(os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID')))
     mode = intake_mode()
     backend = os.getenv('ANIME_AI_BACKEND', 'http')
     if backend not in ('http', 'acp'):
         raise ValueError('unknown ANIME_AI_BACKEND')
+    if backend == 'acp':
+        result['agent'] = acp_bridge.preview('anime')
     return dict(result, intake=mode, collectionAllowed=mode != 'push', editor=backend,
                 ingestTokenConfigured=bool(os.getenv('ANIME_INGEST_TOKEN')),
                 rss=True, websiteConfigured=bool(os.getenv('ANIME_SITE_WEBHOOK_URL')

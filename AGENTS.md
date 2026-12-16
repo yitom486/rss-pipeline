@@ -5,6 +5,7 @@
 ## 技术与工程
 
 - Python 3.12+，使用 uv 管理依赖与锁文件；网络请求统一使用 HTTPX 连接池。业务代码唯一实现位于 `src/rss_pipeline/`；根目录脚本仅用于兼容已有启动命令。
+- 模型协议桥位于 sidecars/acp，使用 Bun 和锁定的 npm 包。首次运行完整测试前执行 `(cd sidecars/acp && bun install --frozen-lockfile --ignore-scripts)`，使用临时目录和模拟 CLI。
 - 运行 `uv sync`；测试使用 `uv run pytest`。协议、会话隔离、推送重试、取消与错误处理需要有行为测试。
 - 一律通过 uv 执行 Python：脚本使用 `uv run python ...`，入口使用 `uv run rss-bot` / `uv run rss-pipeline`，测试使用 `uv run pytest`。不得直接调用 python3、python 或 .venv/bin/python；维护脚本、文档和部署命令也遵守此约定。
 - Codex App Server 使用本机 stdio JSON-RPC。以已安装 CLI 的生成 schema 校验协议；当前验证基线是 0.159.2，动态工具需要 experimentalApi。

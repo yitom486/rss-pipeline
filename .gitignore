@@ -25,3 +25,6 @@ __pycache__/
 
 # Generated persistent reports
 reports/
+
+# Pinned ACP SDK is installed from the sidecar lockfile.
+sidecars/acp/node_modules/

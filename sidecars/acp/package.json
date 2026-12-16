@@ -1,0 +1,1 @@
+{"name":"news-acp-bridge","private":true,"type":"module","dependencies":{"@yitom/acp-client":"0.4.9"}}

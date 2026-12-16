@@ -19,6 +19,7 @@ import time
 import uuid
 import tempfile
 
+from .clients import acp_bridge
 from .anime_ai import AIError
 from .anime_retry import RETRY_SECONDS
 from . import anime_model_guard
@@ -155,6 +156,8 @@ def error_diagnostics(error,now=None):
 
 
 def classify(error):
+    if isinstance(error, dict) and error.get('code') == -32098:
+        return AIError('AI_ACP_connection_lost')
     # Inspect only in memory; never return provider messages, bodies, URLs or headers.
     raw=json.dumps(error,ensure_ascii=False).lower()
     diagnostics=error_diagnostics(error)
@@ -232,7 +235,8 @@ class ACPProcess:
         self.research_ready=False
         log=Path(self.env.get('XDG_DATA_HOME','/nonexistent'))/'opencode/log/opencode.log'
         self.log_offset=log.stat().st_size if log.exists() else 0
-        self.process=await asyncio.create_subprocess_exec(*self.binary,cwd=self.workspace,env=self.env,
+        command = acp_bridge.command('anime', self.binary)
+        self.process=await asyncio.create_subprocess_exec(*command,cwd=self.workspace,env=self.env,
             stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,
             limit=MAX_FRAME,start_new_session=True)
         self.reader=asyncio.create_task(self.read_loop())
@@ -242,6 +246,7 @@ class ACPProcess:
             'clientInfo':{'name':'anime-rss','version':'0.4'}},40)
         if initialized.get('protocolVersion')!=1:raise AIError('AI_ACP_protocol_version_mismatch')
         self.version=initialized.get('agentInfo',{}).get('version')
+        self.sdk_version=initialized.get('newsSdk')
         self.started_at=int(time.time())
         self.loaded_channels={}
         self.blocked_channels=set()
@@ -580,7 +585,7 @@ async def serve(path,acp):
             if len(line)>MAX_FRAME:raise AIError('AI_ACP_input_too_large')
             request=json.loads(line)
             if request.get('op')=='health':
-                response={'ok':True,'version':acp.version,'pid':acp.process.pid if acp.process else None,
+                response={'ok':True,'version':acp.version,'acpClientVersion':getattr(acp,'sdk_version',None),'pid':acp.process.pid if acp.process else None,
                           'started_at':acp.started_at,'model':'anime-locked/'+acp.model,'effort':'high',
                           'concurrency':concurrency,'activeSessions':len(acp.sessions),
                           'channelSessions':dict(acp.channel_ids),**acp.routing_health()}

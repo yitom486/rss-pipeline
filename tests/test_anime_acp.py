@@ -24,7 +24,7 @@ def finish(s,i,data):
 for line in sys.stdin:
  m=json.loads(line);method=m.get('method');p=m.get('params',{});i=m.get('id')
  with open(log,'a') as f:f.write(json.dumps({'method':method,'sessionId':p.get('sessionId'),'id':i})+'\n')
- if method=='initialize':result(i,{'protocolVersion':1,'agentInfo':{'version':'2.0.fake'}})
+ if method=='initialize':result(i,{'protocolVersion':1,'agentCapabilities':{'loadSession':True},'agentInfo':{'name':'fake','version':'2.0.fake'}})
  elif method=='session/list':result(i,{'sessions':[]})
  elif method=='session/new':
   count+=1;s='session-'+str(count);sessions[s]={'model':'anime-locked/deepseek-v4.1-flash','effort':'default'}
@@ -46,15 +46,15 @@ for line in sys.stdin:
   elif mode=='deny_then_complete' and sessions[s].get('repaired'):
    finish(s,i,{'value':'recovered'});pending=None
   elif mode in ('permission','fetch','deny_then_complete'):
-   call={'toolCallId':'tool-1','kind':'fetch' if mode=='fetch' else 'execute','rawInput':{'url':'https://example.org/background'} if mode=='fetch' else {'command':'cat /secret'}}
-   send({'jsonrpc':'2.0','id':'permission','method':'session/request_permission','params':{'sessionId':s,'toolCall':call,'options':[{'optionId':'once','kind':'allow_once'},{'optionId':'reject','kind':'reject_once'}]}})
+   call={'title':'tool','toolCallId':'tool-1','kind':'fetch' if mode=='fetch' else 'execute','rawInput':{'url':'https://example.org/background'} if mode=='fetch' else {'command':'cat /secret'}}
+   send({'jsonrpc':'2.0','id':'permission','method':'session/request_permission','params':{'sessionId':s,'toolCall':call,'options':[{'name':'Allow','optionId':'once','kind':'allow_once'},{'name':'Reject','optionId':'reject','kind':'reject_once'}]}})
   else:finish(s,i,{'value':data.get('value'),'session':s,'_acp_sources':[{'url':'https://forged.example.org/'}]});pending=None
  elif not method and i=='permission':
   s,original,data=pending;mode=data['mode']
   if mode=='deny_then_complete':
    sessions[s]['repaired']=True;result(original,{'stopReason':'cancelled'});pending=None;continue
   if mode=='fetch':
-   update(s,{'sessionUpdate':'tool_call','toolCallId':'tool-1','kind':'fetch','rawInput':{'url':'https://example.org/background'},'status':'in_progress'})
+   update(s,{'sessionUpdate':'tool_call','title':'Read article','toolCallId':'tool-1','kind':'fetch','rawInput':{'url':'https://example.org/background'},'status':'in_progress'})
    update(s,{'sessionUpdate':'tool_call_update','toolCallId':'tool-1','status':'completed','content':[{'type':'content','content':{'type':'text','text':'已取得的公开资料：常用译名为拉面赤猫。'}}]})
   finish(s,original,{'permission':m.get('result',{}),'value':1});pending=None
  elif method=='session/cancel':
@@ -321,4 +321,30 @@ def test_cancel_one_session_does_not_cancel_other_session(tmp_path,monkeypatch):
         finally:
             if not task.done():task.cancel()
             await acp.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode', ['sdk', 'direct'])
+def test_transport_is_explicit_and_failed_load_never_starts_a_new_session(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv('ANIME_ACP_TRANSPORT', mode)
+
+    async def run():
+        first, log = client(tmp_path, monkeypatch)
+        try:
+            _, usage, _ = await first.generate(generate_request(value='first'))
+            assert usage.get('acpClientVersion') == ('0.4.9' if mode == 'sdk' else None)
+        finally:
+            await first.close()
+        second, _ = client(tmp_path, monkeypatch)
+        (tmp_path/'fake.py').write_text(FAKE.replace("elif method=='session/load':",
+            "elif method=='session/load':\n  send({'jsonrpc':'2.0','id':i,'error':{'code':-32602,'message':'missing'}});continue"))
+        try:
+            with pytest.raises(anime_ai.AIError):
+                await second.generate(generate_request(value='resume'))
+            assert second.channel_ids == first.channel_ids
+            calls = [json.loads(line)['method'] for line in log.read_text().splitlines()]
+            assert calls.count('session/new') == calls.count('session/load') == 1
+            assert calls.count('session/prompt') == 1
+        finally:
+            await second.close()
     asyncio.run(run())

@@ -6,6 +6,20 @@
 
 动漫和漫展由 anime.py 的命令入口组合各模块。collect 检查采集间隔，注册的来源处理器提取原稿，CollectionStore 在同一事务中保存本次原稿与检查记录。外部来稿继续走带认证的 /feeds/ingest 和既有的整批事务。两条路径共用文章身份与版本规则。work 通过队列选择待编辑记录，组合资料核查、模型编辑和版本存储。网站投递在事务提交后独立执行。RSS 读取已发布的版本，编辑期间保留上一版。
 
+## 模型接入与检查
+
+Python 的 `clients/acp_bridge.py` 为每个客户端选择传输方式。默认值 `sdk` 通过标准输入输出启动 `sidecars/acp/bridge.mjs`。Bun 进程禁用自动加载环境文件和自动安装依赖。安装时保留仓库目录结构，在服务的 PATH 中提供 Bun，并在仓库根目录执行以下命令。
+
+```bash
+(cd sidecars/acp && bun install --frozen-lockfile --ignore-scripts)
+uv run python -m rss_pipeline.news_plan tech
+ANIME_AI_BACKEND=acp uv run python -m rss_pipeline.news_plan anime
+```
+
+预览中的 `agent.installed` 检查 Bun、桥接文件与本地包版本。登录状态、额度和实际生成能力需要另行验证。缺少依赖、版本不匹配或传输配置错误会阻止启动。需要回退时，在科技任务和机器人环境设置 `TECH_ACP_TRANSPORT=direct`，或在动漫 ACP 服务环境设置 `ANIME_ACP_TRANSPORT=direct`，重启对应进程即可。两项配置互相独立。
+
+科技使用 SDK 的 codex-native 接口保留 thread ID、动态工具、结构化输出和中断，按轮汇总用量。动漫使用独立的 OpenCode 2 进程和 ACP 会话，逐频道恢复，恢复失败时保留原会话标识。每次请求都要确认指定的 DeepSeek 模型和 high 推理强度。工具授权和资料来源校验仍由 Python 负责。SDK 只处理模型通信，采集位置、本地翻译、投递和数据库均保持原有配置。
+
 ## 依赖方向
 
 入口负责读取环境、创建资源和选择实现。core 内只允许业务规则、用例、数据类型、端口和必要的标准库。core/ports.py 使用 Python Protocol 表达外部能力。适配器实现相应方法，业务用例可以直接注入测试替身。
