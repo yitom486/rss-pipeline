@@ -64,3 +64,9 @@ ANIME_AI_BACKEND=acp uv run python -m rss_pipeline.news_plan anime
 ## 验证
 
 运行 uv run pytest -q tests/test_news_architecture.py 验证依赖、调度、并发和回执。运行 uv run pytest -q 验证完整离线套件。运行 uv run python scripts/bench_news.py 测量临时数据库与模拟网络下的性能。结果和口径见 [验证记录](VALIDATION.md)。
+
+## 动漫 Codex 编辑与 OpenCode 初稿
+
+`anime_ai.request_json` 按编辑后端分派审稿、资料规划与成稿请求。选择 codex-native 后由 Python 沿用已有资料核查流程，`clients/codex_editor.py` 每个请求单独创建临时只读线程和目录，不注入科技助手的技能及动态工具。原生接口只接受 JSON 对象结果，丢弃模型自报的私有来源字段。根据传入的输出预算限制接收字符数，不能保证上游的实际计费 token 上限。Codex 和 OpenCode 的额度冷却记录分开保存。
+
+OpenCodeTranslator 实现原有 Translator 端口，通过私有套接字请求草稿。代理为 draft-tech 和 draft-anime 分配独立锁和持久会话，校验请求用途，草稿不授予编辑工具权限。配置见 [运行时选择](FLEXIBLE_NEWS.md#分别选择终审和翻译初稿)。

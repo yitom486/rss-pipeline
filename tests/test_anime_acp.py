@@ -348,3 +348,41 @@ def test_transport_is_explicit_and_failed_load_never_starts_a_new_session(tmp_pa
         finally:
             await second.close()
     asyncio.run(run())
+
+
+def test_translation_channels_cannot_reuse_editor_sessions(tmp_path, monkeypatch):
+    async def run():
+        acp, _ = client(tmp_path, monkeypatch)
+        try:
+            ids = set()
+            for name in ('anime', 'draft-anime', 'draft-tech'):
+                req = generate_request(channel=name)
+                if name.startswith('draft-'):
+                    with pytest.raises(anime_ai.AIError, match='channel_required'):
+                        await acp.generate(req)
+                    req['key'] = 'translation'
+                result, _, _ = await acp.generate(req)
+                ids.add(result['session'])
+            assert len(ids) == 3
+        finally:
+            await acp.close()
+    asyncio.run(run())
+
+
+def test_opencode_translation_is_explicit_and_discards_failed_draft(monkeypatch):
+    from rss_pipeline import local_translation, news_plan
+    monkeypatch.setenv('TECH_TRANSLATION_RUNTIME', 'opencode-v2')
+    monkeypatch.setenv('ANIME_TRANSLATION_RUNTIME', 'off')
+    calls = []
+    def reply(instructions, payload, key, limit, *, timeout):
+        assert payload['channel'] == 'draft-tech' and key == 'translation' and 0 < timeout <= 120
+        calls.append(payload['original'])
+        if len(calls) == 3:
+            raise anime_ai.AIError('AI_HTTP_429')
+        return {'translation':'译文'}, {}, 'test'
+    monkeypatch.setattr(anime_acp, 'request_json', reply)
+    assert news_plan.preview('tech')['translation'] == 'opencode-v2'
+    assert local_translation.draft('anime', 'hello') == {}
+    assert local_translation.draft('tech', 'hello')['translation_draft']['text'] == '译文'
+    assert local_translation.draft('tech', 'x'*3100) == {}
+    assert len(calls) == 3

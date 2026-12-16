@@ -1,5 +1,7 @@
 # 个人资讯助手
 
+开发版支持[分别选择 Codex 终审、OpenCode 2 初稿或本地翻译](FLEXIBLE_NEWS.md#分别选择终审和翻译初稿)。
+
 开发版的科技 Codex 和动漫 OpenCode 2 默认通过 Bun 加载 `@yitom/acp-client@0.4.9`。两个频道可独立切换回直连，见[模型接入与检查](NEWS_ARCHITECTURE.md#模型接入与检查)。动漫 HTTP 后端和本地翻译初稿的配置保持独立。
 
 [架构、扩展入口与离线基准](NEWS_ARCHITECTURE.md)介绍来源、队列、翻译和发布模块。

@@ -184,7 +184,7 @@ class ACPProcess:
         self.process=None;self.pending={};self.counter=0;self.reader=None;self.stderr_reader=None
         self.sessions={};self.version=None;self.started_at=None
         self.start_lock=asyncio.Lock();self.send_lock=asyncio.Lock()
-        self.channel_locks={channel:asyncio.Lock() for channel in ('anime','events')}
+        self.channel_locks={channel:asyncio.Lock() for channel in ('anime','events','draft-anime','draft-tech')}
         self.channel_ids={};self.loaded_channels={};self.blocked_channels=set();self.prompt_done={}
         self.research_ready=False;self.log_offset=0
         self.channel_file=self.workspace/'channel-sessions.json'
@@ -447,6 +447,8 @@ class ACPProcess:
         channel=payload.get('channel') if isinstance(payload,dict) else None
         if channel is None and request.get('key','').startswith('ses_anime_review_'):channel='anime'
         if channel not in self.channel_locks:raise AIError('AI_ACP_channel_required')
+        if channel.startswith('draft-') != (request.get('key') == 'translation'):
+            raise AIError('AI_ACP_channel_required')
         async with self.channel_locks[channel]:
             if channel in self.blocked_channels:raise AIError('AI_ACP_channel_needs_restart')
             return await self.generate_routed(request,timeout,channel)
@@ -550,13 +552,13 @@ class ACPProcess:
         self.process=None
 
 
-def request_json(instructions,payload,key,max_output_tokens):
+def request_json(instructions,payload,key,max_output_tokens,*,timeout=2000):
     path=os.environ.get('ANIME_ACP_SOCKET',str(SOCKET))
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
             # Up to three workers may wait for the same channel's serialized session.
             # Each active prompt has its own 600-second deadline.
-            client.settimeout(2000);client.connect(path)
+            client.settimeout(timeout);client.connect(path)
             body=json.dumps({'instructions':instructions,'payload':payload,'key':key,'max_output_tokens':max_output_tokens},ensure_ascii=False).encode()+b'\n'
             if len(body)>MAX_FRAME:raise AIError('AI_ACP_input_too_large')
             client.sendall(body)

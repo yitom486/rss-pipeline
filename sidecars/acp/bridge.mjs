@@ -5,11 +5,11 @@ import { AcpClient, ACP_CLIENT_VERSION, createTurnSpendAccumulator, DEFAULT_RUNT
 // Reserve stdout for the host protocol, including during SDK startup.
 console.info = console.log = () => {}
 const [channel, command, ...args] = process.argv.slice(2)
-if (!['tech', 'anime'].includes(channel) || !command || ACP_CLIENT_VERSION !== '0.4.9') process.exit(2)
-const tech = channel === 'tech'
+if (!['codex-native', 'opencode-v2'].includes(channel) || !command || ACP_CLIENT_VERSION !== '0.4.9') process.exit(2)
+const native = channel === 'codex-native'
 const manifest = { id: 'news-opencode', name: 'OpenCode', description: 'News editor',
   command, args, requiredEnvKeys: [] }
-const runtime = tech ? { ...DEFAULT_RUNTIME_REGISTRY.resolve('codex-native'),
+const runtime = native ? { ...DEFAULT_RUNTIME_REGISTRY.resolve('codex-native'),
   spawn: { resolveCommand: () => ({command, args}) } } : manifest
 // Native calls preserve Codex input blocks. Each SDK delta belongs to one active turn.
 const turns = new Map()
@@ -34,7 +34,7 @@ function ask(method, params, signal, denied) {
       clearTimeout(timer)
       resolve(value ?? denied)
     }
-    const timer = setTimeout(cancel, tech ? 600000 : 30000)
+    const timer = setTimeout(cancel, native ? 600000 : 30000)
     calls.set(id, finish)
     signal?.addEventListener('abort', cancel, { once: true })
     send({id, method, params})
@@ -56,33 +56,33 @@ const client = new AcpClient({
       if (connected && ['disconnected','error'].includes(status)) void shutdown(1)
     },
     onSessionEvent(event) {
-      if (tech && event.type === 'context_usage' && event.turnSpend && !event.isReplay) {
+      if (native && event.type === 'context_usage' && event.turnSpend && !event.isReplay) {
         turns.get(event.sessionId)?.addStep(event.turnSpend)
       }
     },
     onSessionUpdate(params) {
-      if (!tech && sessions.has(params.sessionId) && !params.isReplay &&
+      if (!native && sessions.has(params.sessionId) && !params.isReplay &&
           params.update?.sessionUpdate !== 'agent_thought_chunk') {
         send({method:'session/update', params})
       }
     },
     async onPermissionRequest({params, signal, kind, nonAutoApprovable, securityWarning}) {
-      if (tech || !sessions.has(params.sessionId) || nonAutoApprovable || securityWarning ||
+      if (native || !sessions.has(params.sessionId) || nonAutoApprovable || securityWarning ||
           (kind && kind !== 'permission')) return cancelled
       const reply = await ask('session/request_permission', params, signal, null)
       return reply?.outcome ?? cancelled
     },
     onNativeNotification({method, params}) {
-      if (tech && method === 'turn/completed') {
+      if (native && method === 'turn/completed') {
         const newsTurnSpend = turns.get(params.threadId)?.snapshot()
         turns.delete(params.threadId)
         send({method, params:{...params, newsTurnSpend}})
         return
       }
-      if (tech && ['turn/plan/updated','item/started','item/completed','item/agentMessage/delta'].includes(method)) send({method, params})
+      if (native && ['turn/plan/updated','item/started','item/completed','item/agentMessage/delta'].includes(method)) send({method, params})
     },
     async onNativeRequest({method, params, signal}) {
-      if (!tech || method !== 'item/tool/call') return undefined
+      if (!native || method !== 'item/tool/call') return undefined
       return ask(method, params, signal, {success:false, contentItems:[]})
     }
   }
@@ -100,7 +100,7 @@ async function route(method, params) {
     return {...init, newsSdk: ACP_CLIENT_VERSION}
   }
   if (!connected) throw Error()
-  if (tech) {
+  if (native) {
     // Preserve native dynamic tools, structured outputs, skill blocks and turn IDs.
     if (method === 'initialized') return
     if (!['thread/start','thread/resume','turn/start','turn/interrupt','model/list'].includes(method)) throw Error()

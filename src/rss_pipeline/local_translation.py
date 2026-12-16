@@ -5,12 +5,20 @@ import time
 
 import httpx
 
+from .core.domain import AIError
 from .core.translation import chunks, translate
 
 
 def settings(channel):
     if channel not in ('anime', 'tech'):
         raise ValueError('unknown_translation_channel')
+    runtime = os.getenv(channel.upper() + '_TRANSLATION_RUNTIME', 'loopback')
+    if runtime == 'off':
+        return None
+    if runtime == 'opencode-v2':
+        return runtime, None
+    if runtime != 'loopback':
+        raise ValueError('invalid_translation_runtime')
     model = os.getenv(channel.upper() + '_TRANSLATION_MODEL', '').strip()
     if not model:
         return None
@@ -18,6 +26,18 @@ def settings(channel):
     if not 1 <= port <= 65535:
         raise ValueError('invalid_translation_port')
     return model, f'http://127.0.0.1:{port}/v1/chat/completions'
+
+
+class OpenCodeTranslator:
+    def __init__(self, channel):
+        self.channel = 'draft-' + channel
+
+    def translate(self, part, remaining):
+        from .anime_acp import request_json
+        result, _, _ = request_json(
+            '忠实翻译原文为简体中文，保留专名、数字与网址。禁止调用工具。只返回 JSON 对象，translation 字段为译文。',
+            {'channel': self.channel, 'original': part}, 'translation', 4096, timeout=remaining)
+        return result['translation']
 
 
 class ChatTranslator:
@@ -47,9 +67,11 @@ def draft(channel, text, language=''):
         if not config:
             return {}
         model, endpoint = config
+        if endpoint is None:
+            return translate(text, OpenCodeTranslator(channel), time.monotonic)
         # Do not reuse the public HTTP client's proxy, cookies or credentials.
         with httpx.Client(trust_env=False, follow_redirects=False) as client:
             return translate(text, ChatTranslator(client, model, endpoint), time.monotonic)
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+    except (AIError, httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         print(json.dumps({'stage': 'translation', 'channel': channel, 'status': 'original_only'}), flush=True)
         return {}

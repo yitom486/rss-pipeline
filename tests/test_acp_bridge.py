@@ -128,3 +128,48 @@ def test_missing_sdk_does_not_start_direct_transport(monkeypatch):
     assert not acp_bridge.preview('tech')['installed']
     with pytest.raises(RuntimeError, match='ACP SDK unavailable'):
         acp_bridge.command('tech', ['agent'])
+
+
+@pytest.mark.parametrize('mode', ['sdk', 'direct'])
+def test_anime_native_editor_is_ephemeral_and_separate(tmp_path, monkeypatch, mode):
+    from rss_pipeline import anime_ai, news_plan
+    monkeypatch.setenv('ANIME_AI_BACKEND', 'http')
+    original = anime_ai.provider_key()
+    monkeypatch.setenv('ANIME_AI_BACKEND', 'codex-native')
+    monkeypatch.setenv('ANIME_CODEX_MODEL', 'editor')
+    monkeypatch.setenv('ANIME_ACP_TRANSPORT', mode)
+    monkeypatch.setenv('TECH_ACP_TRANSPORT', 'invalid')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+    monkeypatch.setenv('ANIME_SITE_WEBHOOK_TOKEN', 'private')
+    binary = tmp_path/'fake-codex'
+    code = CODEX.replace("'calls'", "process.env.HOME+'/calls'").replace(
+        'process.env.TELEGRAM_BOT_TOKEN', 'process.env.ANIME_SITE_WEBHOOK_TOKEN').replace(
+        "if(params.input[0].text!=='cancel')", """if (params.input[0].text.startsWith('{')) {
+          notify('item/agentMessage/delta',{threadId,turnId,delta:JSON.parse(params.input[0].text).answer})
+          complete('completed')
+        } else if(params.input[0].text!=='cancel')""")
+    binary.write_text(f"#!{shutil.which('bun')}\n"+code)
+    binary.chmod(0o700)
+    monkeypatch.setenv('ANIME_CODEX_BIN', str(binary))
+    assert original != anime_ai.provider_key()
+    assert news_plan.preview('anime')['agent']['transport'] == mode
+    result, usage, model = anime_ai.request_json(None, '编辑', {'answer':'{"title":"标题","_acp_sources":[1]}'}, 'test')
+    assert result == {'title':'标题'} and model == 'editor'
+    assert usage.get('acpClientVersion') == ('0.4.9' if mode == 'sdk' else None)
+    rows = [json.loads(r) for r in (tmp_path/'calls').read_text().splitlines()]
+    assert 'secret' not in rows[0]
+    start, = [r['params'] for r in rows if r.get('method') == 'thread/start']
+    assert start['ephemeral'] and start['sandbox']=='read-only' and not os.path.exists(start['cwd'])
+    assert 'dynamicTools' not in start and '编辑' in start['developerInstructions']
+    turn, = [r['params'] for r in rows if r.get('method') == 'turn/start']
+    assert [i['type'] for i in turn['input']] == ['text']
+    with pytest.raises(anime_ai.AIError, match='AI_invalid_JSON'):
+        anime_ai.request_json(None, '编辑', {'answer':'invalid'}, 'test')
+
+
+def test_bad_backend_never_falls_through_to_http(monkeypatch):
+    from rss_pipeline import anime_ai
+    monkeypatch.setenv('ANIME_AI_BACKEND', 'typo')
+    with pytest.raises(anime_ai.AIError, match='AI_unknown_backend'):
+        anime_ai.request_json(None, '', {}, 'test')

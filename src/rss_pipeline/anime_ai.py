@@ -1,4 +1,4 @@
-"""Bounded JSON inference through the user-configured OpenCode v2 gateway."""
+"""Bounded JSON inference through the configured editorial backend."""
 import json
 import os
 import re
@@ -17,7 +17,16 @@ def schema(db):
         provider TEXT PRIMARY KEY, until_at INTEGER NOT NULL, reason TEXT NOT NULL)''')
 
 
+def backend():
+    name = os.getenv('ANIME_AI_BACKEND', 'http')
+    if name not in ('http', 'acp', 'codex-native'):
+        raise AIError('AI_unknown_backend')
+    return name
+
+
 def provider_key():
+    if backend() == 'codex-native':
+        return hashlib.sha256(('codex-native|' + os.getenv('ANIME_CODEX_MODEL', '').strip()).encode()).hexdigest()
     value=os.environ.get('OPENCODE_BASE_URL','https://opencode.ai/inference/go/openai/v1')+'|'+os.environ.get('ANIME_MODEL','deepseek-v4.1-flash')
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -39,7 +48,11 @@ def record_backoff(db, error, now):
 
 
 def request_json(client, instructions, payload, session, max_output_tokens=4500):
-    if os.environ.get('ANIME_AI_BACKEND','http')=='acp':
+    selected = backend()
+    if selected == 'codex-native':
+        from .clients.codex_editor import generate
+        return generate(instructions, payload, max_output_tokens)
+    if selected == 'acp':
         from .anime_acp import request_json as acp_request
         return acp_request(instructions,payload,session,max_output_tokens)
     key = os.environ.get('OPENCODE_API_KEY', '')

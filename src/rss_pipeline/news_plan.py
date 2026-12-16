@@ -23,14 +23,16 @@ def preview(channel):
     except ValueError:
         raise ValueError('invalid translation settings') from None
     result = {'channel': channel, 'translation': 'loopback' if draft else 'off'}
+    if draft and draft[1] is None:
+        result['translation'] = draft[0]
     if channel == 'tech':
-        return dict(result, agent=acp_bridge.preview('tech'), collector='codex', publisher='telegram', fetchWorkers=fetch_workers(),
+        return dict(result, agent=acp_bridge.preview('tech'), runtime='codex-native', collector='codex', publisher='telegram', fetchWorkers=fetch_workers(),
                     telegramConfigured=bool(os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID')))
     mode = intake_mode()
     backend = os.getenv('ANIME_AI_BACKEND', 'http')
-    if backend not in ('http', 'acp'):
+    if backend not in ('http', 'acp', 'codex-native'):
         raise ValueError('unknown ANIME_AI_BACKEND')
-    if backend == 'acp':
+    if backend in ('acp', 'codex-native'):
         result['agent'] = acp_bridge.preview('anime')
     return dict(result, intake=mode, collectionAllowed=mode != 'push', editor=backend,
                 ingestTokenConfigured=bool(os.getenv('ANIME_INGEST_TOKEN')),

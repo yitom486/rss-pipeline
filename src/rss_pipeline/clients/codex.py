@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 
-from .. import config, prompts, activity
+from .. import prompts, activity
 from . import acp_bridge
 
 
@@ -21,7 +21,16 @@ class CodexError(RuntimeError):
 
 
 class AppServer:
-    def __init__(self, *, tool_handler=None, process=None):
+    def __init__(self, *, tool_handler=None, process=None, editor_workspace=None):
+        if editor_workspace is None:
+            from .. import config
+            self.cwd, self.model, binary = config.CODEX_CWD, config.CODEX_MODEL, config.CODEX_BIN
+            channel = 'tech'
+        else:
+            self.cwd = editor_workspace
+            self.model = os.getenv('ANIME_CODEX_MODEL', '').strip()
+            binary = os.getenv('ANIME_CODEX_BIN', 'codex')
+            channel = 'anime'
         self.tool_handler = tool_handler
         self._write_lock = threading.Lock()
         self._state_lock = threading.RLock()
@@ -32,16 +41,21 @@ class AppServer:
         self._tool_context = threading.local()
         self._closed = False
         # Disable inherited connector/shell capabilities: app tools are explicit.
-        command = [config.CODEX_BIN, 'app-server', '--listen', 'stdio://',
+        command = [binary, 'app-server', '--listen', 'stdio://',
                    '-c', 'features.shell_tool=false', '-c', 'features.apps=false',
                    '-c', 'features.plugins=false', '-c', 'features.multi_agent=false',
                    '-c', 'features.browser_use=false', '-c', 'features.computer_use=false']
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('TELEGRAM_', 'ANIME_', 'OPENCODE_', 'BUN_OPTIONS'))
                and k not in ('DEEPSEEK_API_KEY', 'GITHUB_ACCESS_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN')}
-        self.process = process or subprocess.Popen(acp_bridge.command('tech', command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        if editor_workspace is not None:
+            command += ['-c', 'web_search="disabled"', '-c', 'mcp_servers={}']
+            env = {k:v for k,v in env.items() if k in {
+                'HOME','PATH','CODEX_HOME','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR',
+                'HTTPS_PROXY','HTTP_PROXY','NO_PROXY','https_proxy','http_proxy','no_proxy'}}
+        self.process = process or subprocess.Popen(acp_bridge.command(channel, command, native=True), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                    stderr=subprocess.DEVNULL, text=True, bufsize=1,
-                                                   cwd=config.CODEX_CWD, env=env)
+                                                   cwd=self.cwd, env=env)
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
         try:
@@ -141,19 +155,19 @@ class AppServer:
         else:
             self._write({'id': request['id'], 'error': {'code': -32601, 'message': 'Unsupported client request'}})
 
-    def create_thread(self, tools=None, ephemeral=False, model=None):
-        params = {'cwd': config.CODEX_CWD, 'sandbox': 'read-only', 'approvalPolicy': 'never',
-                  'developerInstructions': prompts.ASSISTANT,
+    def create_thread(self, tools=None, ephemeral=False, model=None, *, instructions=prompts.ASSISTANT):
+        params = {'cwd': self.cwd, 'sandbox': 'read-only', 'approvalPolicy': 'never',
+                  'developerInstructions': instructions,
                   'serviceName': 'personal_news_assistant', 'ephemeral': ephemeral}
         if tools:
             params['dynamicTools'] = tools
-        if model or config.CODEX_MODEL:
-            params['model'] = model or config.CODEX_MODEL
+        if model or self.model:
+            params['model'] = model or self.model
         return self.request('thread/start', params)
 
     def resume_thread(self, thread_id, model=None):
         # Dynamic tools persist in the rollout. Never replace a failed resume with a new thread.
-        return self.request('thread/resume', {'threadId': thread_id, 'cwd': config.CODEX_CWD,
+        return self.request('thread/resume', {'threadId': thread_id, 'cwd': self.cwd,
                             'sandbox': 'read-only', 'approvalPolicy': 'never',
                             'developerInstructions': prompts.ASSISTANT, **({'model': model} if model else {})})
 
@@ -176,7 +190,7 @@ class AppServer:
         interrupted_at = None
         try:
             inputs = [{'type': 'text', 'text': text}]
-            skill_path = Path(config.CODEX_CWD) / '.agents/skills/news-assistant/SKILL.md'
+            skill_path = Path(self.cwd) / '.agents/skills/news-assistant/SKILL.md'
             if use_skill and skill_path.is_file():
                 inputs.append({'type': 'skill', 'name': 'news-assistant', 'path': str(skill_path)})
             params = {'threadId': thread_id, 'input': inputs}
