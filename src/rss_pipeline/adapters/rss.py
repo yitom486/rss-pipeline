@@ -13,9 +13,23 @@ from .. import anime_sources, anime_media, anime_video, anime_rich
 
 CONTENT = 'http://purl.org/rss/1.0/modules/content/'
 NEWS = 'urn:anime-rss:news:1'
+DEFAULT_MAX_FEED_BYTES = 1800 * 1024
+DEFAULT_MAX_FEED_ITEMS = 150
+XML_NAMESPACE_OVERHEAD_BYTES = 512
 ET.register_namespace('media', anime_media.MEDIA)
 ET.register_namespace('content', CONTENT)
 ET.register_namespace('news',NEWS)
+
+
+def _read_env_nonneg_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return max(0, value)
 
 
 def body_html(row,*,video_embeds=True):
@@ -93,7 +107,12 @@ def xml_text(value):
                    or 0xE000 <= ord(c) <= 0xFFFD or 0x10000 <= ord(c) <= 0x10FFFF)
 
 
-def render_feed(rows, channel, base, retention=15, *, cache=None):
+def render_feed(rows, channel, base, retention=15, *, cache=None, max_bytes=None, max_items=None):
+    if max_bytes is None:
+        max_bytes = _read_env_nonneg_int('ANIME_FEED_MAX_BYTES', DEFAULT_MAX_FEED_BYTES)
+    if max_items is None:
+        max_items = _read_env_nonneg_int('ANIME_FEED_MAX_ITEMS', DEFAULT_MAX_FEED_ITEMS)
+
     root = ET.Element('rss', version='2.0')
     feed = ET.SubElement(root, 'channel')
     names = {'anime': '日本动漫资讯', 'events': '国内漫展资讯', 'all': '动漫与漫展资讯'}
@@ -108,35 +127,45 @@ def render_feed(rows, channel, base, retention=15, *, cache=None):
     if selected:
         add(feed, 'lastBuildDate', format_datetime(datetime.fromtimestamp(
             max(r['processed_at'] for r in selected), timezone.utc)))
+    used_bytes = len(ET.tostring(root, encoding='utf-8', xml_declaration=True)) + XML_NAMESPACE_OVERHEAD_BYTES
+    included = 0
     for row in selected:
+        if max_items > 0 and included >= max_items:
+            break
         if cache is not None and row['id'] in cache:
-            feed.append(cache[row['id']])
-            continue
-        item = ET.SubElement(feed, 'item')
-        if cache is not None:
-            cache[row['id']] = item
-        result = json.loads(row['result'])
-        title = row['title'] if dict(row).get('language') == 'zh' else result['title_zh']
-        add(item, 'title', ('【资料更新】' if dict(row).get('revision', 1) > 1 else '') + title)
-        event = json.loads(dict(row).get('event_data') or 'null') or {}
-        add(item, 'link', event.get('source_page') or row['url'])
-        guid = ET.SubElement(item, 'guid', isPermaLink='false')
-        guid.text = 'urn:sha256:' + row['id']
-        if dict(row).get('delivery_version') is not None:add(item,'{'+NEWS+'}version',row['delivery_version'])
-        add(item, 'pubDate', format_datetime(datetime.fromtimestamp(row['published_at'], timezone.utc)))
-        add(item, 'category', row['channel'])
-        for index,image in enumerate(anime_media.images(row)):
-            if index==0:
-                ET.SubElement(item,'{'+anime_media.MEDIA+'}thumbnail',url=image['url'])
-            media=ET.SubElement(item,'{'+anime_media.MEDIA+'}content',url=image['url'],medium='image')
-            if urlsplit(image['url']).path.lower().endswith('.svg'):
-                media.set('type','image/svg+xml')
-            if image.get('alt'):add(media,'{'+anime_media.MEDIA+'}description',image['alt'])
-            add(media,'{'+anime_media.MEDIA+'}credit',row['source'])
-        body = body_html(row)
-        # Readers that only implement RSS description must also show the AI sections.
-        add(item, 'description', body)
-        add(item, '{' + CONTENT + '}encoded', body)
+            item = cache[row['id']]
+        else:
+            item = ET.Element('item')
+            result = json.loads(row['result'])
+            title = row['title'] if dict(row).get('language') == 'zh' else result['title_zh']
+            add(item, 'title', ('【资料更新】' if dict(row).get('revision', 1) > 1 else '') + title)
+            event = json.loads(dict(row).get('event_data') or 'null') or {}
+            add(item, 'link', event.get('source_page') or row['url'])
+            guid = ET.SubElement(item, 'guid', isPermaLink='false')
+            guid.text = 'urn:sha256:' + row['id']
+            if dict(row).get('delivery_version') is not None:add(item,'{'+NEWS+'}version',row['delivery_version'])
+            add(item, 'pubDate', format_datetime(datetime.fromtimestamp(row['published_at'], timezone.utc)))
+            add(item, 'category', row['channel'])
+            for index,image in enumerate(anime_media.images(row)):
+                if index==0:
+                    ET.SubElement(item,'{'+anime_media.MEDIA+'}thumbnail',url=image['url'])
+                media=ET.SubElement(item,'{'+anime_media.MEDIA+'}content',url=image['url'],medium='image')
+                if urlsplit(image['url']).path.lower().endswith('.svg'):
+                    media.set('type','image/svg+xml')
+                if image.get('alt'):add(media,'{'+anime_media.MEDIA+'}description',image['alt'])
+                add(media,'{'+anime_media.MEDIA+'}credit',row['source'])
+            body = body_html(row)
+            # Readers that only implement RSS description must also show the AI sections.
+            add(item, 'description', body)
+            add(item, '{' + CONTENT + '}encoded', body)
+            if cache is not None:
+                cache[row['id']] = item
+        item_bytes = len(ET.tostring(item, encoding='utf-8'))
+        if max_bytes > 0 and included > 0 and used_bytes + item_bytes > max_bytes:
+            break
+        feed.append(item)
+        used_bytes += item_bytes
+        included += 1
     return ET.tostring(root, encoding='utf-8', xml_declaration=True)
 
 
